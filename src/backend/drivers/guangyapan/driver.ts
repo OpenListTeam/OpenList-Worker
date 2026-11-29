@@ -251,14 +251,22 @@ export class GuangYaPanDriver implements StorageDriver {
 
     const isDir = found.resType === 2
     let rawUrl = ""
+    let rawUrlError = ""
     if (!isDir) {
-      rawUrl = await this.client.getDownloadURL(found.fileId)
+      try {
+        rawUrl = await this.client.getDownloadURL(found.fileId)
+      } catch (e: any) {
+        // 直链解析失败不吞掉整个 get()：把原因带回给 raw 路由展示，
+        // 避免"该存储驱动未返回下载链接（raw_url 为空）"这种无上下文的报错（#214）
+        rawUrlError = `[GuangYaPan] ${e?.message || "failed to resolve download url"}`
+      }
     }
     this.idCache.set(clean, found.fileId)
 
     return {
       ...gypFileToItem(found),
       raw_url: rawUrl,
+      ...(rawUrlError ? { raw_url_error: rawUrlError } : {}),
     }
   }
 
