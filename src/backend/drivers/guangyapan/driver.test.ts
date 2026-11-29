@@ -279,3 +279,300 @@ test("init: captcha 持续失效达到重试上限后报错，重试次数封顶
   assert.equal(captchaInits, 3)
   assert.equal(verificationCalls, 3)
 })
+
+// ===== #214 修复：下载直链端点迁移（新 /userres/v1 优先，旧网关兜底）+ 可观测性 =====
+
+const FILE_LIST_ROUTE_BODY = {
+  code: 0,
+  msg: "success",
+  data: {
+    total: 1,
+    list: [
+      {
+        fileId: "f1",
+        parentId: "",
+        fileName: "a.txt",
+        fileSize: 3,
+        resType: 1,
+        ctime: 1700000000,
+        utime: 1700000000,
+      },
+    ],
+  },
+}
+
+const NEW_DL = "/userres/v1/get_res_download_url"
+const OLD_DL = "/nd.bizuserres.s/v1/get_res_download_url"
+
+test("getDownloadURL: 新端点成功时不回退旧端点", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  const calls: string[] = []
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    calls.push(u.pathname)
+    if (u.pathname === NEW_DL) {
+      return new Response(
+        JSON.stringify({ msg: "success", data: { signedURL: "https://cdn/new" } }),
+      )
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    const url = await client.getDownloadURL("f1")
+    assert.equal(url, "https://cdn/new")
+  } finally {
+    globalThis.fetch = orig
+  }
+  assert.deepEqual(calls, [NEW_DL])
+})
+
+test("getDownloadURL: 新端点不可用(404)时立即回退旧端点成功", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  const calls: string[] = []
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    calls.push(u.pathname)
+    if (u.pathname === NEW_DL) {
+      // 404 非瞬时错误：postAPI 不重试，getDownloadURL 立即换端点
+      return new Response(JSON.stringify({ detail: "Not Found" }), {
+        status: 404,
+      })
+    }
+    if (u.pathname === OLD_DL) {
+      return new Response(
+        JSON.stringify({ msg: "success", data: { signedURL: "https://cdn/old" } }),
+      )
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    const url = await client.getDownloadURL("f1")
+    assert.equal(url, "https://cdn/old")
+  } finally {
+    globalThis.fetch = orig
+  }
+  assert.deepEqual(calls, [NEW_DL, OLD_DL])
+})
+
+test("getDownloadURL: 408 瞬时错误在单端点内退避重试后成功", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  let calls = 0
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    if (u.pathname === NEW_DL) {
+      calls++
+      if (calls <= 2) {
+        // 光鸭网关 408：{"detail":"请求超时，请稍后重试"}
+        return new Response(JSON.stringify({ detail: "请求超时，请稍后重试" }), {
+          status: 408,
+        })
+      }
+      return new Response(
+        JSON.stringify({ msg: "success", data: { signedURL: "https://cdn/x" } }),
+      )
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    const url = await client.getDownloadURL("f1")
+    assert.equal(url, "https://cdn/x")
+  } finally {
+    globalThis.fetch = orig
+  }
+  assert.equal(calls, 3)
+})
+
+test("getDownloadURL: 非 2xx 错误信息附带响应体，便于定位", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    if (u.pathname === NEW_DL) {
+      return new Response(JSON.stringify({ msg: "quota exceeded" }), {
+        status: 400,
+      })
+    }
+    if (u.pathname === OLD_DL) {
+      return new Response(JSON.stringify({ msg: "quota exceeded" }), {
+        status: 400,
+      })
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    await assert.rejects(
+      () => client.getDownloadURL("f1"),
+      /request failed: status=400 body=.*quota exceeded/,
+    )
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("getDownloadURL: HTTP 200 业务层失败换端点后仍失败则抛出 msg", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  const calls: string[] = []
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    calls.push(u.pathname)
+    if (u.pathname === NEW_DL || u.pathname === OLD_DL) {
+      return new Response(JSON.stringify({ msg: "文件不存在", data: null }))
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    await assert.rejects(
+      () => client.getDownloadURL("f1"),
+      /get download url failed.*msg=文件不存在/,
+    )
+  } finally {
+    globalThis.fetch = orig
+  }
+  // 业务失败不重试：每个端点恰好一次
+  assert.deepEqual(calls, [NEW_DL, OLD_DL])
+})
+
+test("getDownloadURL: msg 成功但链接缺失时重试后拿到直链", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  let calls = 0
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    if (u.pathname === NEW_DL) {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ msg: "success", data: {} }))
+      }
+      return new Response(
+        JSON.stringify({ msg: "success", data: { signedURL: "https://cdn/late" } }),
+      )
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    const url = await client.getDownloadURL("f1")
+    assert.equal(url, "https://cdn/late")
+  } finally {
+    globalThis.fetch = orig
+  }
+  assert.equal(calls, 2)
+})
+
+test("getDownloadURL: 所有端点持续无链接时抛出带上下文的错误", async () => {
+  const client = new GuangYaPanClient({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any) => {
+    const u = new URL(String(url))
+    if (u.pathname === NEW_DL || u.pathname === OLD_DL) {
+      return new Response(JSON.stringify({ msg: "success", data: {} }))
+    }
+    throw new Error(`unexpected fetch: ${u.pathname}`)
+  }) as any
+  try {
+    await assert.rejects(
+      () => client.getDownloadURL("f1"),
+      /get download url failed.*msg=success/,
+    )
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("driver.get: 直链解析失败时返回 raw_url_error 而不是空链接", async () => {
+  const driver = new GuangYaPanDriver({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  await withMockFetch(
+    {
+      "POST /userres/v1/file/get_file_list": { body: FILE_LIST_ROUTE_BODY },
+      [`POST ${NEW_DL}`]: { body: { msg: "文件不存在", data: null } },
+      [`POST ${OLD_DL}`]: { body: { msg: "文件不存在", data: null } },
+    },
+    async () => {
+      const item = await driver.get("/x", "/a.txt")
+      assert.equal(item.raw_url || "", "")
+      assert.match(item.raw_url_error || "", /get download url failed.*msg=文件不存在/)
+      assert.match(item.raw_url_error || "", /\[GuangYaPan\]/)
+    },
+  )
+})
+
+test("driver.get: 正常场景返回 raw_url 且无 raw_url_error", async () => {
+  const driver = new GuangYaPanDriver({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  await withMockFetch(
+    {
+      "POST /userres/v1/file/get_file_list": { body: FILE_LIST_ROUTE_BODY },
+      [`POST ${NEW_DL}`]: {
+        body: { msg: "success", data: { signedURL: "https://cdn/ok" } },
+      },
+    },
+    async () => {
+      const item = await driver.get("/x", "/a.txt")
+      assert.equal(item.raw_url, "https://cdn/ok")
+      assert.equal(item.raw_url_error || "", "")
+    },
+  )
+})
+
+test("driver.get: 新端点被网关下线(408)时回退旧端点拿到直链", async () => {
+  const driver = new GuangYaPanDriver({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "at",
+  })
+  await withMockFetch(
+    {
+      "POST /userres/v1/file/get_file_list": { body: FILE_LIST_ROUTE_BODY },
+      [`POST ${NEW_DL}`]: {
+        status: 408,
+        body: { detail: "请求超时，请稍后重试" },
+      },
+      [`POST ${OLD_DL}`]: {
+        body: { msg: "success", data: { signedURL: "https://cdn/fallback" } },
+      },
+    },
+    async () => {
+      const item = await driver.get("/x", "/a.txt")
+      assert.equal(item.raw_url, "https://cdn/fallback")
+      assert.equal(item.raw_url_error || "", "")
+    },
+  )
+})

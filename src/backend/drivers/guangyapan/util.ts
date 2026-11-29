@@ -61,6 +61,9 @@ function isUploadAlreadyDone(msg: string): boolean {
   )
 }
 
+/** 瞬时错误状态码：退避后重试（408 请求超时 / 429 限流 / 网关 5xx） */
+const TRANSIENT_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504])
+
 export class GuangYaPanClient {
   private accessToken = ""
   private refreshToken = ""
@@ -313,6 +316,13 @@ export class GuangYaPanClient {
     })
   }
 
+  /**
+   * 业务 API 通用 POST：
+   * - 401/403：刷新 access_token 后立即重试一次；
+   * - 408/429/5xx 等瞬时错误：退避重试（光鸭网关 408 的响应体就是
+   *   {"detail":"请求超时，请稍后重试"}，属于典型的可重试错误，不再直接抛给用户）；
+   * - 其他非 2xx：抛错并附带响应体，便于定位接口层问题。
+   */
   async postAPI<T>(path: string, body: any): Promise<T> {
     const doPost = async () => {
       const res = await fetch(`${gypApiBaseURL}${path}`, {
@@ -320,20 +330,45 @@ export class GuangYaPanClient {
         headers: this.apiHeaders(),
         body: JSON.stringify(body ?? {}),
       })
-      return { res, json: (await res.json().catch(() => ({}))) as T }
+      const text = await res.text().catch(() => "")
+      const json = (() => {
+        try {
+          return text ? (JSON.parse(text) as T) : ({} as T)
+        } catch {
+          return {} as T
+        }
+      })()
+      return { res, json, text }
     }
 
-    let { res, json } = await doPost()
-    if ((res.status === 401 || res.status === 403) && this.refreshToken) {
-      await this.refresh()
-      const retried = await doPost()
-      res = retried.res
-      json = retried.json
+    let refreshed = false
+    let lastStatus = 0
+    let lastBody = ""
+    // 初次请求 + 最多 2 次重试 = 最多 3 次
+    const MAX_TRANSIENT_RETRIES = 2
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 500 : 1500))
+      }
+      const { res, json, text } = await doPost()
+
+      if (res.status === 401 || res.status === 403) {
+        if (!refreshed && this.refreshToken) {
+          await this.refresh()
+          refreshed = true
+          continue
+        }
+        throw new Error(`request failed: status=${res.status}${text ? " body=" + text : ""}`)
+      }
+      if (res.ok) return json
+
+      lastStatus = res.status
+      lastBody = text
+      if (!TRANSIENT_STATUSES.has(res.status)) break
     }
-    if (!res.ok) {
-      throw new Error(`request failed: status=${res.status}`)
-    }
-    return json
+    throw new Error(
+      `request failed: status=${lastStatus}${lastBody ? " body=" + lastBody : ""}`,
+    )
   }
 
   async getFileList(parentId: string, pageSize: number, orderBy: number, sortType: number): Promise<GypListResp> {
@@ -346,12 +381,57 @@ export class GuangYaPanClient {
     })
   }
 
+  /**
+   * 获取文件下载直链。
+   *
+   * #214：官方 Web 前端现已改用 `/userres/v1/get_res_download_url`（2026-11 抓包确认），
+   * 驱动早期移植用的 `/nd.bizuserres.s/v1/get_res_download_url` 是旧网关别名，
+   * 正在逐步下线：部分账号/文件会随机出现 HTTP 408「请求超时，请稍后重试」
+   * 或 HTTP 200 但 data 为空，上层表现为 raw_url 为空、下载 404。
+   *
+   * 策略：优先新端点，未拿到链接时回退旧端点；每个端点最多尝试 2 次
+   * （postAPI 内部已对 408/429/5xx 做了退避重试）。业务层明确失败
+   * （HTTP 200 + msg 错误）时立即换下一个端点。都失败才抛出带 code/msg 的错误。
+   */
   async getDownloadURL(fileId: string): Promise<string> {
-    const resp = await this.postAPI<any>(
+    const buildErr = (code: unknown, msg: string) =>
+      `get download url failed: ` +
+      `${code !== undefined ? `code=${code}, ` : ""}msg=${msg || "(empty)"}`
+    // 新端点在前，旧端点兜底
+    const paths = [
+      "/userres/v1/get_res_download_url",
       "/nd.bizuserres.s/v1/get_res_download_url",
-      { fileId },
-    )
-    return (resp?.data?.signedURL || resp?.data?.downloadUrl || "").trim()
+    ]
+    let lastErr: Error | undefined
+    for (const path of paths) {
+      let msg = ""
+      let code: number | undefined
+      // 每个端点：初次请求 + 1 次重试（针对 msg=success 但 data 缺失的瞬时抖动）
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+        try {
+          const resp = await this.postAPI<any>(path, { fileId })
+          const url = (
+            resp?.data?.signedURL ||
+            resp?.data?.downloadUrl ||
+            ""
+          ).trim()
+          if (url) return url
+          msg = resp?.msg || ""
+          code = resp?.code
+          lastErr = new Error(buildErr(code, msg))
+          // 业务层明确失败（HTTP 200 + msg 错误）时不再重试本端点
+          if (!isSuccessMsg(msg)) break
+        } catch (e: any) {
+          // HTTP 层失败（postAPI 已重试瞬时错误）：换下一个端点
+          lastErr = e instanceof Error ? e : new Error(String(e))
+          break
+        }
+      }
+    }
+    throw lastErr ?? new Error("get download url failed: no endpoint succeeded")
   }
 
   async getUploadToken(
