@@ -21,12 +21,20 @@ export type StorageFormat = "map" | "key" | "sql"
 export type EnvContext = Record<string, any>
 
 /** 存储驱动类型 */
-export type StorageDriver = "auto" | "blob" | "cfkv" | "kv" | "d1" | "do" | "mysql"
+export type StorageDriver =
+  | "auto"
+  | "blob"
+  | "cfkv"
+  | "kv"
+  | "d1"
+  | "do"
+  | "mysql"
+  | "postgres"
 
 /**
  * 驱动接口（底层 I/O）
  * 
- * 驱动负责与具体存储系统交互（KV、Blob、D1、MySQL 等），
+ * 驱动负责与具体存储系统交互（KV、Blob、D1、MySQL、PostgreSQL 等），
  * 提供统一的键值读写接口和可选的 SQL 执行接口。
  */
 export interface Driver {

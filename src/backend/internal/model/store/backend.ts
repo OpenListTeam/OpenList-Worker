@@ -2,7 +2,7 @@
  * 持久化后端工厂：按 DB_DRIVER 和 DB_FORMAT 环境变量选择驱动和格式。
  *
  * 新架构（驱动层 + 格式层分离）：
- * - DB_DRIVER: 底层存储驱动（auto/blob/cfkv/kv/d1/do/mysql）
+ * - DB_DRIVER: 底层存储驱动（auto/blob/cfkv/kv/d1/do/mysql/postgres）
  * - DB_FORMAT: 数据存储格式（map/key/sql）
  *
  * 向后兼容（旧配置自动映射）：
@@ -21,6 +21,7 @@ import { checkProxyConfig, kvDriver } from "./driver/kv"
 import { d1Driver } from "./driver/d1"
 import { doDriver } from "./driver/do"
 import { mysqlDriver } from "./driver/mysql"
+import { postgresDriver } from "./driver/postgres"
 import { memoryDriver } from "./driver/memory"
 import { mapFormat } from "./format/map"
 import { keyFormat } from "./format/key"
@@ -39,17 +40,24 @@ import {
 export function readDriver(env?: any): StorageDriver {
   const e = env || (typeof process !== "undefined" ? process.env : {}) || {}
 
-  const driver = readEnv("DB_DRIVER", "auto", env) as StorageDriver
+  const driver = readEnv("DB_DRIVER", "auto", env)
 
   // 向后兼容：DB_DRIVER=json → auto（整对象 JSON 由 DB_FORMAT=map 表达）
-  if ((driver as string) === "json") {
+  if (driver === "json") {
     console.warn(
       "[DEPRECATED] DB_DRIVER=json is deprecated. Use DB_FORMAT=map instead.",
     )
     return "auto"
   }
 
-  return driver
+  // 别名归一化：pg / postgresql / pgsql → postgres（readEnv 已转小写）。
+  // 这三种写法在生态里都很常见（连接串变量名也是 PG_URL / POSTGRES_URL），
+  // 若不做归一化，用户写 DB_DRIVER=pg 会得到 UNKNOWN_DRIVER。
+  if (driver === "pg" || driver === "postgresql" || driver === "pgsql") {
+    return "postgres"
+  }
+
+  return driver as StorageDriver
 }
 
 // readFormat 的实现已下沉到 ./config（驱动层健康检查需要与后端工厂共用同一份
@@ -155,9 +163,10 @@ export function isServerlessRuntime(env?: any): boolean {
 }
 
 /**
- * 自动检测可用的驱动（优先级：mysql → d1 → kv → cfkv → blob → do）。
+ * 自动检测可用的驱动（优先级：postgres → mysql → d1 → kv → cfkv → blob → do）。
  *
- * mysql 仅在显式配置连接信息时参与探测（详见 hasMysqlConfig）。
+ * postgres / mysql 仅在显式配置连接信息时参与探测（详见 hasMysqlConfig /
+ * hasPostgresConfig）。
  *
  * 若全部不可用：
  *  - 本地/容器环境：回退内存（便于开发调试）
@@ -165,14 +174,16 @@ export function isServerlessRuntime(env?: any): boolean {
  *    避免「操作成功但数据丢失」的假象
  */
 async function autoDetectDriver(env?: any): Promise<Driver> {
-  // 检测顺序：mysql → d1 → kv → cfkv → blob → do
+  // 检测顺序：postgres → mysql → d1 → kv → cfkv → blob → do
   //
-  // - mysql 需要网络连接，只有显式配置了连接信息才尝试，否则每次 auto 探测
-  //   都会先尝试建 TCP 连接（失败后继续），在 CF/EO 等边缘环境上纯属浪费。
+  // - postgres / mysql 需要网络连接，只有显式配置了连接信息才尝试，否则每次
+  //   auto 探测都会先尝试建 TCP 连接（失败后继续），在 CF/EO 等边缘环境上纯属浪费。
+  // - 两者都显式配置时 postgres 优先：想强制用 MySQL 就显式写 DB_DRIVER=mysql。
   // - kv 与 cfkv 同为 KV 语义：优先本地 binding（更直接、更快），
   //   其次才走 Cloudflare REST API。
   const candidates: Driver[] = []
 
+  if (hasPostgresConfig(env)) candidates.push(postgresDriver)
   if (hasMysqlConfig(env)) candidates.push(mysqlDriver)
   candidates.push(d1Driver, kvDriver, cfkvDriver, blobDriver, doDriver)
 
@@ -219,6 +230,29 @@ function hasMysqlConfig(env?: any): boolean {
       e.MYSQL_HOST ||
       p.MYSQL_HOST,
   )
+}
+
+/**
+ * 是否显式配置了 PostgreSQL 连接信息。
+ *
+ * 与 hasMysqlConfig 同理：网络型驱动只在运维显式声明后才参与 auto 探测。
+ *
+ * 支持 `DATABASE_URL` 的原因：它是 PaaS / 容器平台的通用约定（Vercel、
+ * Railway、Heroku、Docker Compose 均注入该变量）。代价是「平台自带一个
+ * DATABASE_URL 但用户想用 D1」的场景下 postgres 会先被选中 —— 此时显式写
+ * DB_DRIVER=d1 即可（显式配置永不回退）。
+ */
+function hasPostgresConfig(env?: any): boolean {
+  const e = env || {}
+  const p = typeof process !== "undefined" ? process.env || {} : {}
+  const keys = [
+    "POSTGRES_URLS",
+    "POSTGRES_URL",
+    "PG_URL",
+    "DATABASE_URL",
+    "POSTGRES_HOST",
+  ]
+  return keys.some((k) => Boolean(e[k] || p[k]))
 }
 
 /**
@@ -291,7 +325,7 @@ export const NO_STORAGE_MESSAGE =
   "DB_DRIVER=kv (DB_FORMAT=map or key) and JWT_SECRET\n" +
   "  3. Cloudflare KV / D1: bind the namespace and set DB_DRIVER accordingly\n" +
   "Environment variables to set in the project settings:\n" +
-  "  DB_DRIVER=blob | kv | cfkv | d1 | do | mysql\n" +
+  "  DB_DRIVER=blob | kv | cfkv | d1 | do | mysql | postgres\n" +
   "  DB_FORMAT=map | key | sql"
 
 /**
@@ -318,6 +352,7 @@ const DRIVER_MAP: Record<string, Driver> = {
   d1: d1Driver,
   do: doDriver,
   mysql: mysqlDriver,
+  postgres: postgresDriver,
 }
 
 /**
@@ -406,6 +441,11 @@ const DRIVER_UNAVAILABLE_HINTS: Record<string, string> = {
     "The \"mysql\" driver requires a Node runtime plus connection info " +
     "(MYSQL_URLS, or MYSQL_HOST/MYSQL_PORT/MYSQL_USER/MYSQL_PASS/MYSQL_NAME). " +
     "Cloudflare Workers cannot open raw TCP connections to MySQL.\n",
+  postgres:
+    "The \"postgres\" driver requires a Node runtime plus connection info " +
+    "(POSTGRES_URL / POSTGRES_URLS / PG_URL / DATABASE_URL, or " +
+    "POSTGRES_HOST/POSTGRES_PORT/POSTGRES_USER/POSTGRES_PASS/POSTGRES_NAME). " +
+    "Cloudflare Workers cannot open raw TCP connections to PostgreSQL.\n",
   blob:
     "The \"blob\" driver requires either the EdgeOne Blob SDK (only present " +
     "inside the EdgeOne Makers runtime) or an ESA_BLOB binding on Alibaba ESA.\n",
@@ -486,6 +526,7 @@ const DRIVER_FORMAT_WHITELIST: Record<string, StorageFormat[]> = {
   d1: ["map", "key", "sql"],
   do: ["map", "key", "sql"],
   mysql: ["map", "key", "sql"],
+  postgres: ["map", "key", "sql"],
   memory: ["map", "key"],
 }
 
@@ -519,16 +560,16 @@ function validateDriverFormat(driver: Driver, format: FormatAdapter): void {
       `Driver "${driver.name}" supports: ${supported || "no format"}.\n` +
       (format.name === "sql"
         ? "The \"sql\" format needs a relational driver (SQL query support): " +
-          "d1 | do | mysql.\n"
+          "d1 | do | mysql | postgres.\n"
         : `The "${format.name}" format needs a key-value driver ` +
-          "(get/put/delete/list): kv | cfkv | d1 | do | mysql.\n") +
+          "(get/put/delete/list): kv | cfkv | d1 | do | mysql | postgres.\n") +
       `Fix DB_FORMAT or DB_DRIVER. See ${STORAGE_DOC}`,
     // 非法组合通常只差一个变量，直接给出「改成什么」。
     // 优先建议改 DB_FORMAT（保持用户已选定的驱动），因为驱动往往是被平台
     // 唯一支持的（如 ESA 上只有 blob），而格式才是用户可自由选择的维度。
     format.name === "sql"
       ? `Set DB_FORMAT=map (or key), or switch to a relational driver ` +
-        `(DB_DRIVER=d1 | do | mysql).`
+        `(DB_DRIVER=d1 | do | mysql | postgres).`
       : `Set DB_FORMAT=map for DB_DRIVER="${driver.name}"` +
         (supported.includes("|") ? `, or one of: ${supported}.` : `.`),
   )

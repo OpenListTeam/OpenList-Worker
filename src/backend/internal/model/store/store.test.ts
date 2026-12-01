@@ -18,11 +18,15 @@ import {
   tableSqlName,
   D1_SCHEMA,
   MYSQL_SCHEMA,
+  POSTGRES_SCHEMA,
+  KV_SCHEMA_POSTGRES,
+  buildDdl,
   serializeColumn,
   deserializeColumn,
   rowToEntity,
   entityToRow,
 } from "./schema"
+import { toPgSql } from "./driver/postgres"
 
 /** 基于局部 Map 的内存 KV 驱动（隔离测试）。 */
 function createMockKvDriver(): Driver {
@@ -141,6 +145,14 @@ function createMockSqlDriver(name = "mock-sql"): Driver {
         if (
           /^INSERT INTO `?schema_info`?/i.test(trimmed) &&
           /ON DUPLICATE KEY UPDATE/i.test(trimmed)
+        ) {
+          schemaInfo.set(String(params[0]), String(params[1]))
+          continue
+        }
+        // PostgreSQL 方言：INSERT INTO `schema_info` (...) VALUES (...) ON CONFLICT (`k`) DO UPDATE ...
+        if (
+          /^INSERT INTO `?schema_info`?/i.test(trimmed) &&
+          /ON CONFLICT/i.test(trimmed)
         ) {
           schemaInfo.set(String(params[0]), String(params[1]))
           continue
@@ -277,6 +289,14 @@ test("backend factory: auto detection falls back to memory", async () => {
   assert.equal(b.name, "memory")
 })
 
+test("backend factory: postgres 别名归一化（pg / postgresql / pgsql）", () => {
+  assert.equal(readDriver({ DB_DRIVER: "postgres" }), "postgres")
+  // readEnv 会转小写，因此大小写混写同样命中
+  assert.equal(readDriver({ DB_DRIVER: "PostgreSQL" }), "postgres")
+  assert.equal(readDriver({ DB_DRIVER: "pg" }), "postgres")
+  assert.equal(readDriver({ DB_DRIVER: "PGSQL" }), "postgres")
+})
+
 test("map format: roundtrip via mock KV driver", async () => {
   const driver = createMockKvDriver()
   assert.equal(await mapFormat.save(SAMPLE_DB, driver), true)
@@ -328,6 +348,107 @@ test("sql format: MySQL dialect uses ON DUPLICATE KEY UPDATE (no INSERT OR REPLA
   const driver = createMockSqlDriver("mysql")
   assert.equal(await sqlFormat.save(SAMPLE_DB, driver), true)
   assert.deepEqual(await sqlFormat.load(driver), SAMPLE_DB)
+})
+
+test("schema: PostgreSQL 方言用双引号 + BOOLEAN/BIGINT（不得出现反引号）", () => {
+  assert.ok(POSTGRES_SCHEMA.length >= 8)
+  const ddl = buildDdl("postgres").join("\n")
+
+  assert.match(ddl, /CREATE TABLE IF NOT EXISTS "x_users"/)
+  assert.match(ddl, /"id" BIGINT PRIMARY KEY/)
+  // PG 有原生 BOOLEAN；TINYINT / INTEGER 的 0-1 风格不适用
+  assert.match(ddl, /"disabled" BOOLEAN/)
+  assert.match(ddl, /"username" TEXT/)
+  // PG 不接受反引号标识符
+  assert.doesNotMatch(ddl, /`/)
+
+  // KV 表：PG 主键用 TEXT（无索引长度限制），值列 TEXT
+  assert.match(KV_SCHEMA_POSTGRES.join("\n"), /"key" TEXT PRIMARY KEY/)
+  assert.match(KV_SCHEMA_POSTGRES.join("\n"), /"value" TEXT NOT NULL/)
+})
+
+test("schema: PostgreSQL 布尔列写 true/false，其它方言仍是 0/1", () => {
+  const pg = entityToRow("users", { id: 1, disabled: false }, "boolean")
+  assert.equal(pg.values[pg.columns.indexOf("disabled")], false)
+
+  const pgTrue = entityToRow("users", { id: 1, disabled: true }, "boolean")
+  assert.equal(pgTrue.values[pgTrue.columns.indexOf("disabled")], true)
+
+  // 默认（int）：MySQL / SQLite 既有落库形态不变
+  const intRow = entityToRow("users", { id: 1, disabled: false })
+  assert.equal(intRow.values[intRow.columns.indexOf("disabled")], 0)
+
+  // 读回：PG 返回的布尔值同样能被识别
+  assert.equal(deserializeColumn({ name: "disabled", type: "bool" }, true), true)
+  assert.equal(deserializeColumn({ name: "disabled", type: "bool" }, false), false)
+
+  // 与 Go 共享库时列可能是 timestamptz，node-postgres 返回 Date → 归一化为 ISO
+  const d = new Date("2026-12-01T00:00:00.000Z")
+  assert.equal(
+    deserializeColumn({ name: "modified", type: "date" }, d),
+    "2026-12-01T00:00:00.000Z",
+  )
+})
+
+test("postgres driver: toPgSql 把反引号与 ? 翻译成 PG 语法", () => {
+  assert.equal(
+    toPgSql(
+      "INSERT INTO `x_users` (`id`, `username`) VALUES (?, ?) " +
+        "ON CONFLICT (`id`) DO UPDATE SET `username` = EXCLUDED.`username`",
+    ),
+    'INSERT INTO "x_users" ("id", "username") VALUES ($1, $2) ' +
+      'ON CONFLICT ("id") DO UPDATE SET "username" = EXCLUDED."username"',
+  )
+
+  // 占位符编号按出现顺序递增
+  assert.equal(
+    toPgSql("DELETE FROM `x_metas` WHERE `id` NOT IN (?, ?, ?)"),
+    'DELETE FROM "x_metas" WHERE "id" NOT IN ($1, $2, $3)',
+  )
+
+  // 单引号字面量内部的 ? 与反引号不得被改写
+  assert.equal(
+    toPgSql("SELECT '?' AS q, `a` FROM t WHERE `b` = ?"),
+    `SELECT '?' AS q, "a" FROM t WHERE "b" = $1`,
+  )
+
+  // sqlFormat.load 的第一步
+  assert.equal(
+    toPgSql("SELECT v FROM schema_info WHERE k = ?"),
+    "SELECT v FROM schema_info WHERE k = $1",
+  )
+})
+
+test("sql format: PostgreSQL 方言生成 ON CONFLICT ... DO UPDATE SET（带 EXCLUDED）", async () => {
+  const base = createMockSqlDriver("postgres")
+  const seen: string[] = []
+  const driver: Driver = {
+    ...base,
+    batch: async (statements) => {
+      for (const s of statements) seen.push(s.sql)
+      return base.batch!(statements)
+    },
+  }
+
+  assert.equal(await sqlFormat.save(SAMPLE_DB, driver), true)
+  assert.deepEqual(await sqlFormat.load(driver), SAMPLE_DB)
+
+  const insert = seen.find((s) => /INSERT INTO `x_users`/.test(s))
+  assert.ok(insert, "必须为 users 表生成 UPSERT 语句")
+  assert.match(String(insert), /ON CONFLICT \(`id`\) DO UPDATE SET/)
+  assert.match(String(insert), /`username` = EXCLUDED\.`username`/)
+  // 主键不得出现在 UPDATE 子句里（写回自身无意义）
+  assert.doesNotMatch(String(insert), /`id` = EXCLUDED\.`id`/)
+  // 不能混用 MySQL 语法
+  assert.doesNotMatch(String(insert), /ON DUPLICATE KEY|VALUES\(`/)
+
+  // schema_info 的初始化标记也要走 PG 方言（冲突列是 k）
+  const mark = seen.find((s) => /INSERT INTO `schema_info`/.test(s))
+  assert.ok(mark)
+  assert.match(
+    String(mark),
+    /ON CONFLICT \(`k`\) DO UPDATE SET `v` = EXCLUDED\.`v`/,
+  )
 })
 
 test("sql format: 大表不使用超限的 NOT IN，改用差集分片删除（issue #180）", async () => {

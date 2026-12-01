@@ -150,7 +150,7 @@ pnpm run deploy:worker
 | :--- | :--- | :--- |
 | `JWT_SECRET` | (无) | JWT 令牌签名密钥（≥16 字符） |
 | `DB_FORMAT` | `map` | `map`（Json）/ `key`（分 key）/ `sql`（关系表） |
-| `DB_DRIVER` | `auto` | 可选 `auto` / `blob` / `cfkv` / `kv` / `d1` / `do` / `mysql` |
+| `DB_DRIVER` | `auto` | 可选 `auto` / `blob` / `cfkv` / `kv` / `d1` / `do` / `mysql` / `postgres` |
 | `DB_CIPHER` | `none` | 敏感字段落盘算法，如 `aes-256-gcm` |
 
 
