@@ -3,7 +3,8 @@
  *
  * 每个字段对应一列，表结构由 schema.ts 的 TABLES 定义。字段名对齐 Go 的
  * json tag，表名通过 TABLE_SQL_NAMES 映射为 Go 的复数名并加上固定前缀 "x_"
- * 前缀（默认 x_），因此 D1 / MySQL 中的表结构与 Go 的 GORM 建表结果一致。
+ * 前缀（默认 x_），因此 D1 / MySQL / PostgreSQL 中的表结构与 Go 的 GORM
+ * 建表结果一致。
  */
 import type { FormatAdapter, Driver } from "../types"
 import {
@@ -14,6 +15,7 @@ import {
   tableSqlName,
   rowToEntity,
   entityToRow,
+  type BoolEncoding,
 } from "../schema"
 
 const INIT_MARK = "openlist_config"
@@ -36,19 +38,38 @@ function quote(name: string): string {
 }
 
 /**
+ * 驱动对应的布尔落盘风格。
+ *
+ * PostgreSQL 的 BOOLEAN 列不接受 0/1 整数参数，必须写 true/false；
+ * SQLite（INTEGER）与 MySQL（TINYINT(1)）继续用 0/1。
+ */
+function boolEncodingOf(driver: Driver): BoolEncoding {
+  return driver.name === "postgres" ? "boolean" : "int"
+}
+
+/**
  * 生成 UPSERT 语句。
  *
- * SQLite（D1 / DO）与 MySQL 语法不同，必须按方言分支：
- *   - SQLite: INSERT OR REPLACE INTO ...
- *   - MySQL:  INSERT INTO ... ON DUPLICATE KEY UPDATE ...
+ * 三种方言语法不同，必须按方言分支：
+ *   - SQLite（D1 / DO）: INSERT OR REPLACE INTO ...
+ *   - MySQL:            INSERT INTO ... ON DUPLICATE KEY UPDATE col = VALUES(col)
+ *   - PostgreSQL:       INSERT INTO ... ON CONFLICT (pk) DO UPDATE SET col = EXCLUDED.col
  *
- * 驱动名即方言标识：d1 / do 为 SQLite，mysql 为 MySQL。
+ * 驱动名即方言标识：d1 / do 为 SQLite，mysql 为 MySQL，postgres 为 PostgreSQL。
+ *
+ * 注意：本文件统一用**反引号 + `?` 占位符**生成 SQL（SQLite / MySQL 原生支持），
+ * PostgreSQL 驱动在把语句交给 pg 之前会做方言转换（反引号 → 双引号、
+ * `?` → `$n`，见 driver/postgres.ts 的 toPgSql），因此这里无需再区分占位符风格。
+ *
+ * @param pkColumn 冲突判定用的主键列名（PostgreSQL 的 ON CONFLICT 必须显式给出）。
+ *                 缺省取第一列 —— schema.ts 的 TABLES 定义中主键恒为第一列。
  */
 function upsertSql(
   table: string,
   columns: string[],
   params: any[],
   driver: Driver,
+  pkColumn?: string,
 ): { sql: string; params: any[] } {
   const cols = columns.map((c) => quote(c)).join(", ")
   const placeholders = columns.map(() => "?").join(", ")
@@ -64,6 +85,23 @@ function upsertSql(
       ? `INSERT INTO ${table} (${cols}) VALUES (${placeholders}) ON DUPLICATE KEY UPDATE ${updates}`
       : `INSERT INTO ${table} (${cols}) VALUES (${placeholders})`
     return { sql, params }
+  }
+
+  if (driver.name === "postgres") {
+    // PostgreSQL 用 ON CONFLICT：必须点名冲突列，且引用新值要用 EXCLUDED 伪表
+    // （PG 没有 MySQL 的 VALUES(col) 函数形式）。
+    const pk = pkColumn ?? columns[0]
+    const updates = columns
+      .filter((c) => c !== pk)
+      .map((c) => `${quote(c)} = EXCLUDED.${quote(c)}`)
+      .join(", ")
+    const conflict = updates
+      ? `ON CONFLICT (${quote(pk)}) DO UPDATE SET ${updates}`
+      : `ON CONFLICT (${quote(pk)}) DO NOTHING`
+    return {
+      sql: `INSERT INTO ${table} (${cols}) VALUES (${placeholders}) ${conflict}`,
+      params,
+    }
   }
 
   return {
@@ -154,8 +192,12 @@ export const sqlFormat: FormatAdapter = {
       const keepKeys: string[] = []
 
       for (const entity of entities) {
-        const { columns, values } = entityToRow(table, entity)
-        const upsert = upsertSql(qn(table, env), columns, values, driver)
+        const { columns, values } = entityToRow(
+          table,
+          entity,
+          boolEncodingOf(driver),
+        )
+        const upsert = upsertSql(qn(table, env), columns, values, driver, keyCol)
         statements.push({ sql: upsert.sql, params: upsert.params })
 
         const pk = entity?.[keyCol]
@@ -198,6 +240,7 @@ export const sqlFormat: FormatAdapter = {
         ["k", "v"],
         [INIT_MARK, String(Date.now())],
         driver,
+        "k",
       ),
     )
 
@@ -230,7 +273,7 @@ export const sqlFormat: FormatAdapter = {
     ]
 
     for (const entity of records) {
-      const { columns, values } = entityToRow(t, entity)
+      const { columns, values } = entityToRow(t, entity, boolEncodingOf(driver))
       const placeholders = columns.map(() => "?").join(", ")
       const sql = `INSERT INTO ${qn(t, env)} (${columns
         .map((c) => quote(c))
@@ -273,9 +316,10 @@ export const sqlFormat: FormatAdapter = {
     const t = table as TableName
     void key
 
-    const { columns, values } = entityToRow(t, record)
-    // 方言兼容的 UPSERT（SQLite: INSERT OR REPLACE / MySQL: ON DUPLICATE KEY UPDATE）
-    const { sql } = upsertSql(qn(t, env), columns, values, driver)
+    const { columns, values } = entityToRow(t, record, boolEncodingOf(driver))
+    // 方言兼容的 UPSERT（SQLite: INSERT OR REPLACE / MySQL: ON DUPLICATE KEY UPDATE /
+    // PostgreSQL: ON CONFLICT DO UPDATE）
+    const { sql } = upsertSql(qn(t, env), columns, values, driver, TABLE_KEY[t])
 
     await driver.execute(sql, values, env)
   },

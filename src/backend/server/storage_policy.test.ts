@@ -24,7 +24,7 @@ import { getStoreStatus } from "../internal/model/store/backend"
  *   3. 合法的「驱动 × 格式」矩阵应只有：
  *        blob + map
  *        kv / cfkv + map / key
- *        d1 / do / mysql + map / key / sql
+ *        d1 / do / mysql / postgres + map / key / sql
  *      其余皆为无效组合。
  */
 
@@ -169,6 +169,7 @@ test("合法矩阵：仅文档列出的组合被接受，其余皆 INVALID_COMBI
     CF_KV_UUID: "uuid",
     CF_API_KEY: "key",
     MYSQL_URLS: "mysql://u:p@h:3306/d",
+    POSTGRES_URL: "postgres://u:p@h:5432/d",
   }
 
   const expected: Record<string, string[]> = {
@@ -178,6 +179,7 @@ test("合法矩阵：仅文档列出的组合被接受，其余皆 INVALID_COMBI
     d1: ["map", "key", "sql"],
     do: ["map", "key", "sql"],
     mysql: ["map", "key", "sql"],
+    postgres: ["map", "key", "sql"],
   }
 
   for (const [driver, allowed] of Object.entries(expected)) {

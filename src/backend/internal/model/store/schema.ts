@@ -293,9 +293,25 @@ export function tableSqlName(table: DdlTableName, env?: any): string {
 }
 
 /**
- * 对象字段值 → SQL 列值。
+ * 布尔值落盘风格。
+ *
+ *   int      - 0 / 1（SQLite INTEGER、MySQL TINYINT(1)）
+ *   boolean  - true / false（PostgreSQL 原生 BOOLEAN，不接受 0/1 整数参数）
  */
-export function serializeColumn(col: ColumnDef, value: any): any {
+export type BoolEncoding = "int" | "boolean"
+
+/**
+ * 对象字段值 → SQL 列值。
+ *
+ * `boolEncoding` 由驱动决定：PostgreSQL 的 BOOLEAN 列在绑定 0/1 数字时会被
+ * 服务端拒绝（"invalid input syntax for type boolean: 0"），因此必须传
+ * "boolean"；其余方言保持 0/1（与既有落库数据兼容）。
+ */
+export function serializeColumn(
+  col: ColumnDef,
+  value: any,
+  boolEncoding: BoolEncoding = "int",
+): any {
   if (value === undefined || value === null) {
     // 主键不能为 null，直接返回 null 让调用方处理
     if (col.pk) return null
@@ -305,7 +321,7 @@ export function serializeColumn(col: ColumnDef, value: any): any {
     switch (col.type) {
       case "string": return ""
       case "number": return 0
-      case "bool":   return 0
+      case "bool":   return boolEncoding === "boolean" ? false : 0
       case "json":   return "null"
       case "date":   return ""
       default:       return ""
@@ -317,7 +333,7 @@ export function serializeColumn(col: ColumnDef, value: any): any {
     case "number":
       return typeof value === "number" ? value : Number(value)
     case "bool":
-      return value ? 1 : 0
+      return boolEncoding === "boolean" ? Boolean(value) : value ? 1 : 0
     case "json":
       return typeof value === "string" ? value : JSON.stringify(value)
     case "date": {
@@ -357,6 +373,10 @@ export function deserializeColumn(col: ColumnDef, value: any): any {
       }
     }
     case "date":
+      // 与 Go 共享物理库时，列可能是 timestamptz 而非 TEXT，node-postgres
+      // 会把这类列解析成 Date 对象。统一归一化为 ISO 字符串，避免上层拿到
+      // 「有时是字符串、有时是 Date」的漂移值。
+      if (value instanceof Date) return value.toISOString()
       return value
     default:
       return value
@@ -385,8 +405,14 @@ export function rowToEntity(table: DdlTableName, row: any): any {
 
 /**
  * 将对象转换为 INSERT 的列与参数。
+ *
+ * `boolEncoding` 透传给 serializeColumn（PostgreSQL 需要 true/false）。
  */
-export function entityToRow(table: DdlTableName, entity: any): {
+export function entityToRow(
+  table: DdlTableName,
+  entity: any,
+  boolEncoding: BoolEncoding = "int",
+): {
   columns: string[]
   values: any[]
 } {
@@ -396,17 +422,33 @@ export function entityToRow(table: DdlTableName, entity: any): {
   for (const col of def.columns) {
     const key = col.key ?? col.name
     columns.push(col.name)
-    values.push(serializeColumn(col, entity?.[key]))
+    values.push(serializeColumn(col, entity?.[key], boolEncoding))
   }
   return { columns, values }
 }
 
+/**
+ * 支持的 SQL 方言。
+ *
+ *   sqlite   - Cloudflare D1 / Durable Objects
+ *   mysql    - 外部 MySQL（mysql2）
+ *   postgres - 外部 PostgreSQL（pg）
+ */
+export type SqlDialect = "sqlite" | "mysql" | "postgres"
+
 /** SQL 列类型 → 方言类型。 */
-function sqlType(col: ColumnDef, dialect: "sqlite" | "mysql"): string {
+function sqlType(col: ColumnDef, dialect: SqlDialect): string {
   switch (col.type) {
     case "number":
-      return dialect === "mysql" ? "BIGINT" : "INTEGER"
+      // MySQL / PostgreSQL 都用 BIGINT：id 可能超出 32 位，且与 Go 的
+      // GORM 映射（int64 → bigint）保持一致，便于共享同一物理库。
+      return dialect === "sqlite" ? "INTEGER" : "BIGINT"
     case "bool":
+      // PostgreSQL 有原生 BOOLEAN，且**不接受** 0/1 整数参数
+      // （"invalid input syntax for type boolean: 0"）。因此 PG 用 BOOLEAN，
+      // 并在写入时把布尔值序列化为 true/false（见 serializeColumn 的
+      // boolEncoding 参数）。这也与 Go GORM 在 PG 上的 bool → boolean 一致。
+      if (dialect === "postgres") return "BOOLEAN"
       return dialect === "mysql" ? "TINYINT(1)" : "INTEGER"
     case "string":
     case "json":
@@ -417,9 +459,14 @@ function sqlType(col: ColumnDef, dialect: "sqlite" | "mysql"): string {
   }
 }
 
-/** 列标识符统一加反引号（SQLite 与 MySQL 均支持）。 */
-function quote(name: string): string {
-  return "`" + name + "`"
+/**
+ * 列标识符引用方式。
+ *
+ *   SQLite / MySQL - 反引号（两者都接受）
+ *   PostgreSQL     - 双引号（PG 不接受反引号，那是 MySQL 方言）
+ */
+function quote(name: string, dialect: SqlDialect = "sqlite"): string {
+  return dialect === "postgres" ? '"' + name + '"' : "`" + name + "`"
 }
 
 /**
@@ -427,12 +474,12 @@ function quote(name: string): string {
  */
 function buildTableDdl(
   def: TableDef,
-  dialect: "sqlite" | "mysql",
+  dialect: SqlDialect,
   tableName: string,
 ): string {
   const parts: string[] = []
   for (const col of def.columns) {
-    let line = `${quote(col.name)} ${sqlType(col, dialect)}`
+    let line = `${quote(col.name, dialect)} ${sqlType(col, dialect)}`
     if (col.pk) {
       line += " PRIMARY KEY"
     } else if (!col.nullable) {
@@ -443,23 +490,23 @@ function buildTableDdl(
     }
     parts.push(line)
   }
-  return `CREATE TABLE IF NOT EXISTS ${quote(tableName)} (${parts.join(", ")})`
+  return `CREATE TABLE IF NOT EXISTS ${quote(tableName, dialect)} (${parts.join(", ")})`
 }
 
 /**
  * 生成 schema_info 表（标记 SQL 格式是否已初始化）。
  */
-function buildSchemaInfoDdl(dialect: "sqlite" | "mysql"): string {
+function buildSchemaInfoDdl(dialect: SqlDialect): string {
   const k = dialect === "mysql" ? "VARCHAR(255)" : "TEXT"
   const v = "TEXT"
-  return `CREATE TABLE IF NOT EXISTS ${quote("schema_info")} (${quote("k")} ${k} PRIMARY KEY, ${quote("v")} ${v})`
+  return `CREATE TABLE IF NOT EXISTS ${quote("schema_info", dialect)} (${quote("k", dialect)} ${k} PRIMARY KEY, ${quote("v", dialect)} ${v})`
 }
 
 /**
  * 生成完整的建表语句数组（幂等）。表名固定为 "x_" 前缀（对齐 Go），
  * 复数表名对齐 Go 的 GORM 命名策略。
  */
-export function buildDdl(dialect: "sqlite" | "mysql", env?: any): string[] {
+export function buildDdl(dialect: SqlDialect, env?: any): string[] {
   const out: string[] = [buildSchemaInfoDdl(dialect)]
   // 建表覆盖全部 DDL 表（含不参与往返的 sshkeys），保证与 Go 共享库时结构一致
   for (const name of DDL_TABLE_NAMES) {
@@ -474,6 +521,9 @@ export const D1_SCHEMA: string[] = buildDdl("sqlite")
 /** 兼容旧导出：MySQL 方言建表语句。 */
 export const MYSQL_SCHEMA: string[] = buildDdl("mysql")
 
+/** PostgreSQL 方言建表语句。 */
+export const POSTGRES_SCHEMA: string[] = buildDdl("postgres")
+
 /**
  * KV 表（供 map/key 格式做键值存储）的建表语句。
  *
@@ -486,4 +536,14 @@ export const KV_SCHEMA_SQLITE: string[] = [
 
 export const KV_SCHEMA_MYSQL: string[] = [
   "CREATE TABLE IF NOT EXISTS `kv` (`key` VARCHAR(512) PRIMARY KEY, `value` LONGTEXT NOT NULL)",
+]
+
+/**
+ * PostgreSQL 的 KV 表。
+ *
+ * 与 MySQL 的差异：PG 的 btree 索引没有 MySQL 那 3072 字节的长度限制，
+ * 因此主键直接用 TEXT（免去 VARCHAR(512) 的截断风险，且键长不受限）。
+ */
+export const KV_SCHEMA_POSTGRES: string[] = [
+  `CREATE TABLE IF NOT EXISTS ${quote("kv", "postgres")} (${quote("key", "postgres")} TEXT PRIMARY KEY, ${quote("value", "postgres")} TEXT NOT NULL)`,
 ]
