@@ -50,6 +50,17 @@ import { parseZip, extractZipEntry, ZipArchive } from "../internal/archive/zip"
 import { assertSafeUrl, getTrustedHosts } from "../pkg/http"
 import { seedRouter, torrentLegacyRouter } from "./seed"
 import { r2CanSignDirectUpload } from "../drivers/r2/driver"
+import { GoogleDrive } from "../drivers/google_drive/driver"
+import { d1Driver } from "../internal/model/store/driver/d1"
+import {
+  getGoogleDriveUpload,
+  GOOGLE_UPLOAD_PREFIX,
+  googleDriveChunkSize,
+  googleDriveSnapshot,
+  googleDriveUploadExpired,
+  openGoogleDriveUpload,
+  putGoogleDriveChunk,
+} from "../internal/upload/google-drive"
 
 /**
  * 该路径所属存储是否禁止目录列表（对齐 Go handles.FsList 的 DisableIndex 判断）。
@@ -1463,7 +1474,7 @@ fsRouter.post("/multipart/init", async (c) => {
   const rawChunk = parseInt(c.req.header("X-Chunk-Size") || "0", 10)
   const md5 = c.req.header("X-File-Md5") || ""
 
-  if (!rawPath.trim() || size <= 0) {
+  if (!rawPath.trim() || !Number.isSafeInteger(size) || size <= 0) {
     return c.json(
       { code: 400, message: "Missing File-Path / X-File-Size header", data: null },
       400,
@@ -1477,11 +1488,59 @@ fsRouter.post("/multipart/init", async (c) => {
   const requestContext = getStorageRequestContext(c)
 
   try {
-    const resolved = await resolvePath(actualDir)
+    const resolved = await resolvePath(actualDir, c.env)
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
+    if (driver instanceof GoogleDrive && (await d1Driver.isAvailable(c.env))) {
+      const target = getActualPath(user, rawPath)
+      try {
+        validateDirPath(dir)
+        validateFileName(name)
+      } catch (error) {
+        return c.json({
+          code: 400,
+          message: safeErrorMessage(error),
+          data: null,
+        })
+      }
+      const chunkSize = googleDriveChunkSize(
+        clampChunkSize(rawChunk),
+        getUploadSizeLimit(c, true),
+      )
+      if (!chunkSize) {
+        return c.json({
+          code: 400,
+          message: "Google Drive needs chunks of at least 256 KiB",
+          data: null,
+        })
+      }
+      const modified = c.req.header("Last-Modified")
+      const identity = md5
+        ? `md5:${md5}`
+        : modified
+          ? `modified:${modified}`
+          : ""
+      const mimeType =
+        c.req.header("Content-Type") || "application/octet-stream"
+      const data = await openGoogleDriveUpload(
+        c.env,
+        {
+          owner: user.id ?? 0,
+          path: rawPath,
+          target,
+          storageId: resolved.storage!.id,
+          size,
+          chunkSize,
+          mimeType,
+          identity,
+        },
+        () =>
+          driver.startResumableUpload(resolved.physical!, name, size, mimeType),
+      )
+      return c.json({ code: 200, message: "success", data })
+    }
     if (typeof (driver as any).createUploadSession !== "function") {
       // 存储不支持分片：返回 data:null，前端自动回退到流式上传
       return c.json({ code: 200, message: "success", data: null })
@@ -1551,7 +1610,26 @@ fsRouter.put("/multipart/chunk", async (c) => {
   if (!canWrite(user)) return permissionDenied(c)
 
   const uploadId = c.req.header("X-Upload-Id") || ""
-  const chunkIndex = parseInt(c.req.header("X-Chunk-Index") || "-1", 10)
+  const indexHeader = c.req.header("X-Chunk-Index") || "-1"
+  if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
+    try {
+      const upload = await readGoogleDriveSession(c.env, uploadId, user)
+      if (!upload) return c.json(googleDriveUploadExpired)
+      const body = await readBodyWithinLimit(c, true)
+      if (!body.ok) return tooLargeResponse(c, body.limit, "Part")
+      return c.json(
+        await putGoogleDriveChunk(
+          c.env,
+          upload,
+          Number(indexHeader),
+          body.buffer,
+        ),
+      )
+    } catch (error) {
+      return c.json({ code: 500, message: safeErrorMessage(error), data: null })
+    }
+  }
+  const chunkIndex = parseInt(indexHeader, 10)
   const session = uploadId ? getSession(uploadId) : undefined
 
   // 会话所有者校验：非本人会话按「不存在」处理（不泄露会话是否存在）
@@ -1615,6 +1693,18 @@ fsRouter.post("/multipart/complete", async (c) => {
   if (!canWrite(user)) return permissionDenied(c)
 
   const uploadId = c.req.header("X-Upload-Id") || ""
+  if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
+    const upload = await readGoogleDriveSession(c.env, uploadId, user)
+    if (!upload) return c.json(googleDriveUploadExpired)
+    const data = googleDriveSnapshot(upload)
+    if (data.state !== "completed")
+      return c.json({
+        code: 409,
+        message: "Google Drive is still receiving the file",
+        data,
+      })
+    return c.json({ code: 200, message: "success", data })
+  }
   const session = uploadId ? getSession(uploadId) : undefined
   if (!session || !sessionOwnedBy(session, user)) {
     return c.json(
@@ -1668,6 +1758,15 @@ fsRouter.get("/multipart/status", async (c) => {
     return c.json({ code: 401, message: "Unauthorized", data: null }, 401)
   }
   const uploadId = c.req.query("upload_id") || ""
+  if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
+    const upload = await readGoogleDriveSession(c.env, uploadId, user)
+    if (!upload) return c.json(googleDriveUploadExpired)
+    return c.json({
+      code: 200,
+      message: "success",
+      data: googleDriveSnapshot(upload),
+    })
+  }
   const session = uploadId ? getSession(uploadId) : undefined
   if (!session || !sessionOwnedBy(session, user)) {
     return c.json(
@@ -1677,6 +1776,17 @@ fsRouter.get("/multipart/status", async (c) => {
   }
   return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
 })
+
+async function readGoogleDriveSession(
+  env: unknown,
+  id: string,
+  user: Awaited<ReturnType<typeof getUserFromContext>>,
+) {
+  if (!user || !(await d1Driver.isAvailable(env))) return
+  const upload = await getGoogleDriveUpload(env, id, user.id ?? 0)
+  if (upload && getActualPath(user, upload.path) === upload.target)
+    return upload
+}
 
 // ---- 归档（Archive）----
 // ZIP（Store/Deflate）：Worker 内置 DecompressionStream，完整支持。

@@ -1,0 +1,200 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { Hono } from "hono"
+import { saveDb } from "../internal/model/db"
+import { getGoogleDriveUpload } from "../internal/upload/google-drive"
+import { fsRouter } from "./fs"
+import { publicRouter } from "./public"
+
+test("Google Drive multipart upload persists progress and resumes partial chunks", async (t) => {
+  const sqlite = await import("node:sqlite").catch(() => null)
+  if (!sqlite) return t.skip("This integration test uses Node's SQLite")
+  const db = new sqlite.DatabaseSync(":memory:")
+  t.after(() => db.close())
+  const binding = () => ({
+    prepare(sql: string) {
+      const statement = db.prepare(sql)
+      function bind(...params: Array<string | number | null>) {
+        return {
+          run: async () => statement.run(...params),
+          all: async () => ({ results: statement.all(...params) }),
+          first: async () => statement.get(...params),
+        }
+      }
+      return { ...bind(), bind }
+    },
+  })
+  let env = {
+    DB: binding(),
+    DB_DRIVER: "d1",
+    DB_FORMAT: "map",
+    MAX_UPPART: "1048576",
+  }
+  const token = "DRIVE_MULTIPART_TEST"
+  await saveDb(
+    {
+      settings: [{ key: "token", value: token }],
+      users: [
+        {
+          id: 1,
+          username: "admin",
+          password: "unused",
+          role: 2,
+          permission: 0,
+          base_path: "/",
+          disabled: false,
+        },
+      ],
+      storages: [
+        {
+          id: 1,
+          mount_path: "/drive",
+          driver: "Google Drive",
+          disabled: false,
+          addition: JSON.stringify({
+            refresh_token: "test",
+            use_online_api: false,
+          }),
+        },
+      ],
+      shares: [],
+    },
+    env,
+  )
+
+  const chunkSize = 1024 * 1024
+  const size = chunkSize + 3
+  const sessionUrl =
+    "https://www.googleapis.com/upload/drive/v3/files?upload_id=test-session"
+  let starts = 0
+  let googleOffset = 0
+  let googleSize = size
+  const ranges: string[] = []
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url === "https://oauth2.googleapis.com/token") {
+      return Response.json({ access_token: "test", expires_in: 3600 })
+    }
+    const headers = new Headers(init.headers)
+    if (init.method === "POST") {
+      assert.match(url, /uploadType=resumable/)
+      googleSize = Number(headers.get("X-Upload-Content-Length"))
+      starts++
+      return new Response(null, { headers: { Location: sessionUrl } })
+    }
+    assert.equal(url, sessionUrl)
+    assert.equal(init.redirect, "manual")
+    const range = headers.get("Content-Range")!
+    if (range !== `bytes */${googleSize}`) {
+      ranges.push(range)
+      const [_, offset, end] = /^bytes (\d+)-(\d+)\//.exec(range)!
+      assert.equal(Number(offset), googleOffset)
+      assert.equal(
+        (init.body as Uint8Array).length,
+        Number(end) + 1 - Number(offset),
+      )
+      if (googleOffset === 0) googleOffset = chunkSize / 2
+      else {
+        googleOffset = Number(end) + 1
+        if (googleOffset === size)
+          throw new TypeError("response lost after commit")
+      }
+    }
+    if (googleOffset === googleSize) return new Response(null, { status: 200 })
+    return new Response(null, {
+      status: 308,
+      headers: googleOffset ? { Range: `bytes=0-${googleOffset - 1}` } : {},
+    })
+  })
+
+  const app = new Hono()
+  app.route("/fs", fsRouter)
+  app.route("/public", publicRouter)
+  const settings = await app.request("/public/settings", {}, env)
+  assert.equal((await settings.json()).data.multipart_enabled, "true")
+
+  async function request(
+    route: string,
+    method: string,
+    headers: Record<string, string> = {},
+    body?: BodyInit,
+  ) {
+    const res = await app.request(
+      `/fs/multipart/${route}`,
+      {
+        method,
+        headers: { Authorization: token, ...headers },
+        body,
+      },
+      env,
+    )
+    return res.json()
+  }
+  const init = (file = "/drive/file.bin", bytes = size) =>
+    request("init", "POST", {
+      "File-Path": encodeURIComponent(file),
+      "Last-Modified": "12345",
+      "X-File-Size": String(bytes),
+      "X-Chunk-Size": String(2 * chunkSize),
+    })
+  const first = await init()
+  assert.equal(first.code, 200, JSON.stringify(first))
+  const id = first.data.upload_id
+  assert.equal(first.data.chunk_size, chunkSize)
+  assert.ok(!JSON.stringify(first).includes(sessionUrl))
+  assert.equal(await getGoogleDriveUpload(env, id, 42), undefined)
+  const uploadHeaders = { "X-Upload-Id": id }
+  const chunk = (index: number, length: number) =>
+    request(
+      "chunk",
+      "PUT",
+      {
+        ...uploadHeaders,
+        "X-Chunk-Index": String(index),
+      },
+      new Uint8Array(length),
+    )
+  assert.equal((await chunk(1, 3)).code, 409)
+  assert.equal(ranges.length, 0)
+  assert.equal((await chunk(0, chunkSize - 1)).code, 400)
+  assert.equal((await chunk(0, chunkSize)).code, 409)
+
+  // A fresh binding sees the saved session and Google’s partial chunk.
+  env = { ...env, DB: binding() }
+  const resumed = await init()
+  assert.equal(resumed.data.resumed, true)
+  assert.equal(resumed.data.upload_id, id)
+  assert.equal(starts, 1)
+  assert.equal((await chunk(0, chunkSize)).data.frontier, 1)
+  assert.equal((await chunk(0, chunkSize)).data.frontier, 1)
+  assert.equal((await request("complete", "POST", uploadHeaders)).code, 409)
+  assert.equal((await chunk(1, 3)).code, 409)
+  assert.equal((await chunk(1, 3)).data.state, "completed")
+  assert.equal(
+    (await request("complete", "POST", uploadHeaders)).data.received_bytes,
+    size,
+  )
+  assert.deepEqual(ranges, [
+    `bytes 0-${chunkSize - 1}/${size}`,
+    `bytes ${chunkSize / 2}-${chunkSize - 1}/${size}`,
+    `bytes ${chunkSize}-${size - 1}/${size}`,
+  ])
+  const largeSize = 3 * 1024 ** 3
+  const large = await init("/drive/large.bin", largeSize)
+  assert.equal(large.data.total_chunks, 3072)
+  googleOffset = largeSize - chunkSize
+  db.prepare("UPDATE google_drive_uploads SET uploaded = ? WHERE id = ?").run(
+    googleOffset,
+    large.data.upload_id,
+  )
+  const finalChunk = await request(
+    "chunk",
+    "PUT",
+    { "X-Upload-Id": large.data.upload_id, "X-Chunk-Index": "3071" },
+    new Uint8Array(chunkSize),
+  )
+  assert.equal(finalChunk.data.received_bytes, largeSize)
+  assert.equal(
+    ranges.at(-1),
+    `bytes ${largeSize - chunkSize}-${largeSize - 1}/${largeSize}`,
+  )
+})

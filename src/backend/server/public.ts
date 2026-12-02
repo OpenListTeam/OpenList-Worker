@@ -17,6 +17,7 @@ import {
   readFormat,
 } from "../internal/model/store/backend"
 import { setUserPassword } from "../pkg/password"
+import { d1Driver } from "../internal/model/store/driver/d1"
 // 脱敏 / 截断：与全局 503 拦截（index.ts）共用同一套规则
 import { reasonLines, redact } from "./storage-error"
 
@@ -406,6 +407,7 @@ publicRouter.get("/env_check", async (c) => {
 
 publicRouter.get("/settings", async (c) => {
   const db = await getDb(c.env)
+  const hasD1 = await d1Driver.isAvailable(c.env)
 
   // Default settings aligned with Go backend InitialSettings()
   // Source: internal/bootstrap/data/setting.go + internal/conf/const.go
@@ -417,6 +419,8 @@ publicRouter.get("/settings", async (c) => {
     // 后端类型标识：前端据此在 GO / TS 模式间切换功能开关。
     // Go 版 OpenList 后端不返回此字段，前端缺省视为 "go"。
     backend: "ts-worker",
+    multipart_enabled: String(hasD1),
+    multipart_chunk_size: "10",
     announcement: "",
     pagination_type: "pagination",
     default_page_size: "20",
