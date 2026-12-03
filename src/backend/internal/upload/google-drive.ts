@@ -78,6 +78,7 @@ export async function openGoogleDriveUpload(
     storageRevision: string
     size: number
     chunkSize: number
+    maxPartSize: number
     mimeType: string
     identity: string
   },
@@ -90,6 +91,7 @@ export async function openGoogleDriveUpload(
     storageRevision,
     size,
     chunkSize,
+    maxPartSize,
     mimeType,
     identity,
   } = input
@@ -111,8 +113,9 @@ export async function openGoogleDriveUpload(
   ).join("")
   const [existing] = await d1Driver.query!(
     `SELECT * FROM google_drive_uploads
-     WHERE resume_key = ? AND owner = ? AND uploaded < size AND expires_at > ?`,
-    [resumeKey, owner, Date.now()],
+     WHERE resume_key = ? AND owner = ? AND uploaded < size AND expires_at > ?
+       AND chunk_size <= ?`,
+    [resumeKey, owner, Date.now(), maxPartSize],
     env,
   )
   if (existing) return { ...googleDriveSnapshot(existing), resumed: true }
@@ -122,8 +125,9 @@ export async function openGoogleDriveUpload(
   const url = await create()
   const now = Date.now()
   await d1Driver.execute!(
-    "DELETE FROM google_drive_uploads WHERE expires_at <= ?",
-    [now],
+    `DELETE FROM google_drive_uploads
+     WHERE expires_at <= ? OR (resume_key = ? AND uploaded < size AND chunk_size > ?)`,
+    [now, resumeKey, maxPartSize],
     env,
   )
   // Concurrent init requests may create two Google sessions. Both callers use
@@ -132,7 +136,8 @@ export async function openGoogleDriveUpload(
     `INSERT INTO google_drive_uploads (id, resume_key, owner, path, target, storage_revision, size, chunk_size, mime_type, url, expires_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(resume_key) WHERE uploaded < size
-     DO UPDATE SET resume_key = excluded.resume_key RETURNING *`,
+     DO UPDATE SET resume_key = excluded.resume_key
+     WHERE google_drive_uploads.chunk_size <= ? RETURNING *`,
     [
       id,
       resumeKey,
@@ -145,6 +150,7 @@ export async function openGoogleDriveUpload(
       mimeType,
       url,
       now + SESSION_LIFETIME,
+      maxPartSize,
     ],
     env,
   )

@@ -302,4 +302,29 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   assert.equal(relocated.data.resumed, false)
   assert.notEqual(relocated.data.upload_id, next.upload_id)
   assert.equal(destinations.at(-1)?.parent, "new-root")
+
+  // A deployment can lower its part limit while a D1 session is open.
+  const smallerChunkSize = chunkSize / 2
+  env = { ...env, DB: binding(), MAX_UPPART: String(smallerChunkSize) }
+  assert.equal(
+    (await request("status?upload_id=" + relocated.data.upload_id, "GET")).code,
+    410,
+  )
+  const resized = await init()
+  assert.equal(resized.code, 200)
+  assert.equal(resized.data.resumed, false)
+  assert.equal(resized.data.chunk_size, smallerChunkSize)
+  assert.notEqual(resized.data.upload_id, relocated.data.upload_id)
+  assert.equal(
+    await getGoogleDriveUpload(env, relocated.data.upload_id, 0),
+    undefined,
+  )
+  assert.equal((await init()).data.upload_id, resized.data.upload_id)
+  const smallerChunk = await request(
+    "chunk",
+    "PUT",
+    { "X-Upload-Id": resized.data.upload_id, "X-Chunk-Index": "0" },
+    new Uint8Array(smallerChunkSize),
+  )
+  assert.equal(smallerChunk.data.frontier, 1)
 })

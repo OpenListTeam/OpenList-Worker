@@ -1,4 +1,4 @@
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
 import {
   flushPendingDriverState,
   listItems,
@@ -1512,9 +1512,10 @@ fsRouter.post("/multipart/init", async (c) => {
           data: null,
         })
       }
+      const maxPartSize = getUploadSizeLimit(c, true)
       const chunkSize = googleDriveChunkSize(
         clampChunkSize(rawChunk),
-        getUploadSizeLimit(c, true),
+        maxPartSize,
       )
       if (!chunkSize) {
         return c.json({
@@ -1543,6 +1544,7 @@ fsRouter.post("/multipart/init", async (c) => {
           ),
           size,
           chunkSize,
+          maxPartSize,
           mimeType,
           identity,
         },
@@ -1623,7 +1625,7 @@ fsRouter.put("/multipart/chunk", async (c) => {
   const indexHeader = c.req.header("X-Chunk-Index") || "-1"
   if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
     try {
-      const upload = await readGoogleDriveSession(c.env, uploadId, user)
+      const upload = await readGoogleDriveSession(c, uploadId, user)
       if (!upload) return c.json(googleDriveUploadExpired)
       const actualDir = getActualPath(user, splitUploadPath(upload.path).dir)
       if (await deniedByMetaWriteAcl(c, user, [actualDir, upload.target]))
@@ -1707,7 +1709,7 @@ fsRouter.post("/multipart/complete", async (c) => {
 
   const uploadId = c.req.header("X-Upload-Id") || ""
   if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
-    const upload = await readGoogleDriveSession(c.env, uploadId, user)
+    const upload = await readGoogleDriveSession(c, uploadId, user)
     if (!upload) return c.json(googleDriveUploadExpired)
     const data = googleDriveSnapshot(upload)
     if (data.state !== "completed")
@@ -1772,7 +1774,7 @@ fsRouter.get("/multipart/status", async (c) => {
   }
   const uploadId = c.req.query("upload_id") || ""
   if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
-    const upload = await readGoogleDriveSession(c.env, uploadId, user)
+    const upload = await readGoogleDriveSession(c, uploadId, user)
     if (!upload) return c.json(googleDriveUploadExpired)
     return c.json({
       code: 200,
@@ -1791,13 +1793,21 @@ fsRouter.get("/multipart/status", async (c) => {
 })
 
 async function readGoogleDriveSession(
-  env: unknown,
+  c: Context,
   id: string,
   user: Awaited<ReturnType<typeof getUserFromContext>>,
 ) {
+  const env = c.env
   if (!user || !(await d1Driver.isAvailable(env))) return
   const upload = await getGoogleDriveUpload(env, id, user.id ?? 0)
-  if (!upload || getActualPath(user, upload.path) !== upload.target) return
+  if (
+    !upload ||
+    getActualPath(user, upload.path) !== upload.target ||
+    (upload.uploaded < upload.size &&
+      upload.chunk_size > getUploadSizeLimit(c, true))
+  ) {
+    return
+  }
 
   // Storage changes can be saved by another isolate while an upload is open.
   const { dir } = splitUploadPath(upload.path)
