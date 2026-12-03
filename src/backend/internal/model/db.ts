@@ -2056,6 +2056,28 @@ async function resolveFieldCipher(
   return createFieldCipher(cipher, secret)
 }
 
+/** Protect a credential stored outside the main configuration tables. */
+export async function sealStoredSecret(
+  value: string,
+  env: unknown,
+): Promise<string> {
+  if (!value || isSealedCiphertext(value) || readCipher(env) === "none")
+    return value
+  const fieldCipher = await resolveFieldCipher(env)
+  if (!fieldCipher) throw new Error("Database encryption key is unavailable")
+  return cipherPrefix(fieldCipher.cipher) + (await fieldCipher.encrypt(value))
+}
+
+export async function unsealStoredSecret(
+  value: string,
+  env: unknown,
+): Promise<string> {
+  if (!isSealedCiphertext(value)) return value
+  const fieldCipher = await resolveFieldCipher(env, { needDecrypt: true })
+  if (!fieldCipher) throw new Error("Database encryption key is unavailable")
+  return fieldCipher.decrypt(value)
+}
+
 async function sealDb(
   data: any,
   fieldCipher: FieldCipher | null,

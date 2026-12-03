@@ -1,3 +1,4 @@
+import { sealStoredSecret, unsealStoredSecret } from "../model/db"
 import { d1Driver } from "../model/store/driver/d1"
 import type { MultipartSnapshot } from "./multipart"
 
@@ -118,11 +119,21 @@ export async function openGoogleDriveUpload(
     [resumeKey, owner, Date.now(), maxPartSize],
     env,
   )
-  if (existing) return { ...googleDriveSnapshot(existing), resumed: true }
+  if (existing) {
+    const sealedUrl = await sealStoredSecret(existing.url, env)
+    if (sealedUrl !== existing.url) {
+      await d1Driver.execute!(
+        "UPDATE google_drive_uploads SET url = ? WHERE id = ? AND url = ?",
+        [sealedUrl, existing.id, existing.url],
+        env,
+      )
+    }
+    return { ...googleDriveSnapshot(existing), resumed: true }
+  }
 
   // Keep each upload ID valid for retries, even after a new upload starts.
   const id = GOOGLE_UPLOAD_PREFIX + crypto.randomUUID()
-  const url = await create()
+  const url = await sealStoredSecret(await create(), env)
   const now = Date.now()
   await d1Driver.execute!(
     `DELETE FROM google_drive_uploads
@@ -174,15 +185,16 @@ function googleProgress(response: Response, size: number): number {
 }
 
 async function sendToGoogle(
-  session: GoogleDriveUpload,
+  url: string,
+  mimeType: string,
   range: string,
   body?: Uint8Array<ArrayBuffer>,
 ) {
-  const response = await fetch(session.url, {
+  const response = await fetch(url, {
     method: "PUT",
     headers: {
       "Content-Range": range,
-      "Content-Type": session.mime_type,
+      "Content-Type": mimeType,
     },
     body: body ?? "",
     redirect: "manual",
@@ -241,9 +253,14 @@ export async function putGoogleDriveChunk(
 
   let uploaded = current.uploaded
   let expired = false
+  let sealedUrl: string | null = null
   try {
+    const url = await unsealStoredSecret(current.url, env)
+    const storedUrl = await sealStoredSecret(current.url, env)
+    if (storedUrl !== current.url) sealedUrl = storedUrl
+
     // The last request may have reached Drive before the Worker recorded it.
-    const status = await sendToGoogle(current, `bytes */${size}`)
+    const status = await sendToGoogle(url, current.mime_type, `bytes */${size}`)
     expired = status.status === 404 || status.status === 410
     if (expired) return googleDriveUploadExpired
     if (status.status === 429 || status.status >= 500) return retry
@@ -252,7 +269,8 @@ export async function putGoogleDriveChunk(
     if (uploaded < start) return retry
 
     const response = await sendToGoogle(
-      current,
+      url,
+      current.mime_type,
       `bytes ${uploaded}-${end - 1}/${size}`,
       body.slice(uploaded - start),
     )
@@ -279,9 +297,10 @@ export async function putGoogleDriveChunk(
     } else {
       await d1Driver.execute!(
         `UPDATE google_drive_uploads
-         SET uploaded = ?, locked_until = 0, url = CASE WHEN size = ? THEN '' ELSE url END
+         SET uploaded = ?, locked_until = 0,
+             url = CASE WHEN size = ? THEN '' ELSE COALESCE(?, url) END
          WHERE id = ? AND locked_until = ?`,
-        [uploaded, uploaded, id, lock],
+        [uploaded, uploaded, sealedUrl, id, lock],
         env,
       )
     }

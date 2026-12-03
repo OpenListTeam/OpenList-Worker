@@ -27,6 +27,8 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     DB: binding(),
     DB_DRIVER: "d1",
     DB_FORMAT: "map",
+    DB_CIPHER: "aes-256-gcm",
+    JWT_SECRET: "test-only-google-drive-multipart-encryption",
     MAX_UPPART: "1048576",
   }
   const token = "DRIVE_MULTIPART_TEST"
@@ -176,6 +178,7 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   assert.equal(first.data.chunk_size, chunkSize)
   assert.ok(!JSON.stringify(first).includes(sessionUrl))
   assert.equal(await getGoogleDriveUpload(env, id, 42), undefined)
+  assert.match((await getGoogleDriveUpload(env, id, 0))!.url, /^enc:v2:/)
   const uploadHeaders = {
     "X-Upload-Id": id,
     "Content-Type": "application/json",
@@ -195,13 +198,14 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   assert.equal((await chunk(0, chunkSize - 1)).code, 400)
   assert.equal((await chunk(0, chunkSize)).code, 409)
 
-  // A fresh binding sees the saved session and Google’s partial chunk.
-  env = { ...env, DB: binding() }
+  // A fresh binding reads the saved ciphertext even if encryption was disabled.
+  env = { ...env, DB: binding(), DB_CIPHER: "none" }
   const resumed = await init()
   assert.equal(resumed.data.resumed, true)
   assert.equal(resumed.data.upload_id, id)
   assert.equal(starts, 1)
   assert.equal((await chunk(0, chunkSize)).data.frontier, 1)
+  assert.match((await getGoogleDriveUpload(env, id, 0))!.url, /^enc:v2:/)
   assert.equal((await chunk(0, chunkSize)).data.frontier, 1)
   assert.equal((await request("complete", "POST", uploadHeaders)).code, 409)
   assert.equal((await chunk(1, 3)).code, 409)
@@ -327,4 +331,35 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     new Uint8Array(smallerChunkSize),
   )
   assert.equal(smallerChunk.data.frontier, 1)
+
+  // Enabling encryption protects existing active URLs when they are reused.
+  const legacy = await init("/drive/legacy.bin")
+  const legacyChunk = await init("/drive/legacy-chunk.bin")
+  assert.equal(
+    (await getGoogleDriveUpload(env, legacy.data.upload_id, 0))!.url,
+    sessionUrl,
+  )
+  assert.equal(
+    (await getGoogleDriveUpload(env, legacyChunk.data.upload_id, 0))!.url,
+    sessionUrl,
+  )
+  env = { ...env, DB: binding(), DB_CIPHER: "aes-256-gcm" }
+  const protectedUpload = await init("/drive/legacy.bin")
+  assert.equal(protectedUpload.data.upload_id, legacy.data.upload_id)
+  assert.equal(protectedUpload.data.resumed, true)
+  assert.match(
+    (await getGoogleDriveUpload(env, legacy.data.upload_id, 0))!.url,
+    /^enc:v2:/,
+  )
+  const protectedChunk = await request(
+    "chunk",
+    "PUT",
+    { "X-Upload-Id": legacyChunk.data.upload_id, "X-Chunk-Index": "0" },
+    new Uint8Array(smallerChunkSize),
+  )
+  assert.equal(protectedChunk.data.frontier, 1)
+  assert.match(
+    (await getGoogleDriveUpload(env, legacyChunk.data.upload_id, 0))!.url,
+    /^enc:v2:/,
+  )
 })
