@@ -1492,7 +1492,7 @@ const loadDb = async (envCtx?: any) => {
   return memoryDb
 }
 
-export const getDb = async (envCtx?: any) => {
+export const getDb = async (envCtx?: any, options?: { fresh?: boolean }) => {
   if (envCtx) {
     globalEnvCtx = envCtx
   }
@@ -1514,7 +1514,9 @@ export const getDb = async (envCtx?: any) => {
 
   // 2) Short-TTL memoization: sequential calls in one request reuse the result.
   const hit = dbCache.get(cacheKey)
-  if (hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) return hit.db
+  if (!options?.fresh && hit && Date.now() - hit.ts < DB_CACHE_TTL_MS) {
+    return hit.db
+  }
 
   const promise = loadDb(envCtx)
     .then((db) => {
@@ -2054,6 +2056,28 @@ async function resolveFieldCipher(
   return createFieldCipher(cipher, secret)
 }
 
+/** Protect a credential stored outside the main configuration tables. */
+export async function sealStoredSecret(
+  value: string,
+  env: unknown,
+): Promise<string> {
+  if (!value || isSealedCiphertext(value) || readCipher(env) === "none")
+    return value
+  const fieldCipher = await resolveFieldCipher(env)
+  if (!fieldCipher) throw new Error("Database encryption key is unavailable")
+  return cipherPrefix(fieldCipher.cipher) + (await fieldCipher.encrypt(value))
+}
+
+export async function unsealStoredSecret(
+  value: string,
+  env: unknown,
+): Promise<string> {
+  if (!isSealedCiphertext(value)) return value
+  const fieldCipher = await resolveFieldCipher(env, { needDecrypt: true })
+  if (!fieldCipher) throw new Error("Database encryption key is unavailable")
+  return fieldCipher.decrypt(value)
+}
+
 async function sealDb(
   data: any,
   fieldCipher: FieldCipher | null,
@@ -2367,8 +2391,12 @@ export const saveDb = async (
   return true
 }
 
-export async function resolvePath(virtualPath: string, envCtx?: any) {
-  const db = await getDb(envCtx)
+export async function resolvePath(
+  virtualPath: string,
+  envCtx?: any,
+  options?: { fresh?: boolean },
+) {
+  const db = await getDb(envCtx, options)
 
   // ============ 路径遍历防护增强 (2026-09-08) ============
   // 1. URL 解码（防止 %2e%2e 等编码绕过）

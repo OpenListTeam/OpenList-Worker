@@ -336,31 +336,12 @@ export class GoogleDriveClient {
       })
     } else {
       // Resumable upload (large files)
-      const params = new URLSearchParams({
-        uploadType: "resumable",
-        supportsAllDrives: "true",
-      })
-      await this.ensureToken()
-      const initRes = await fetch(
-        `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.accessToken}`,
-            "Content-Type": "application/json",
-            "X-Upload-Content-Type": mimeType,
-            "X-Upload-Content-Length": String(content.length),
-          },
-          body: JSON.stringify({ name: filename, parents: [parentId] }),
-        },
+      const uploadUrl = await this.startResumableUpload(
+        parentId,
+        filename,
+        content.length,
+        mimeType,
       )
-      if (!initRes.ok) {
-        throw new Error(
-          `[GoogleDrive] Resumable upload init failed: ${initRes.status}`,
-        )
-      }
-      const uploadUrl = initRes.headers.get("location")
-      if (!uploadUrl) throw new Error("[GoogleDrive] No upload URL returned")
 
       // Upload in chunks
       let offset = 0
@@ -381,6 +362,41 @@ export class GoogleDriveClient {
         offset += chunk.length
       }
     }
+  }
+
+  public async startResumableUpload(
+    parentId: string,
+    filename: string,
+    size: number,
+    mimeType: string,
+  ): Promise<string> {
+    const params = new URLSearchParams({
+      uploadType: "resumable",
+      supportsAllDrives: "true",
+    })
+    await this.ensureToken()
+    const initRes = await fetch(
+      `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+          "Content-Type": "application/json",
+          "X-Upload-Content-Type": mimeType,
+          "X-Upload-Content-Length": String(size),
+        },
+        body: JSON.stringify({ name: filename, parents: [parentId] }),
+      },
+    )
+    if (!initRes.ok) {
+      throw new Error(
+        `[GoogleDrive] Resumable upload init failed: ${initRes.status}`,
+      )
+    }
+    const uploadUrl = initRes.headers.get("location")
+    if (!uploadUrl) throw new Error("[GoogleDrive] No upload URL returned")
+
+    return uploadUrl
   }
 
   // ===================================================

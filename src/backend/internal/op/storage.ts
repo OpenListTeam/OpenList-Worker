@@ -270,12 +270,7 @@ async function createDriver(
   ) {
     driver = new DriverGooglePhoto(parseAddition(storageConfig))
     await driver.init?.()
-  } else if (
-    normDriver === "googledrive" ||
-    normDriver === "gdrive" ||
-    normDriver === "google" ||
-    normDriver.startsWith("google")
-  ) {
+  } else if (isGoogleDriveDriver(driverName)) {
     driver = new GoogleDrive(parseAddition(storageConfig))
     await driver.init?.()
   } else if (
@@ -1350,6 +1345,16 @@ function isCloud189Driver(driverName: string): boolean {
     normDriver === "cloud189" ||
     normDriver === "ctyun" ||
     normDriver === "189pan"
+  )
+}
+
+export function isGoogleDriveDriver(driverName: string): boolean {
+  const name = (driverName || "").toLowerCase().replace(/[^a-z0-9]/g, "")
+  return (
+    name === "gdrive" ||
+    (name.startsWith("google") &&
+      name !== "googlephoto" &&
+      name !== "googlephotos")
   )
 }
 
