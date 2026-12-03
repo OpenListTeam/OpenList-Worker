@@ -67,6 +67,8 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
     )`,
     `CREATE UNIQUE INDEX IF NOT EXISTS google_drive_uploads_receiving_key
      ON google_drive_uploads (resume_key) WHERE uploaded < size`,
+    `CREATE INDEX IF NOT EXISTS google_drive_uploads_expiry
+     ON google_drive_uploads (expires_at)`,
   ]) {
     await db.prepare(ddl).run()
   }
