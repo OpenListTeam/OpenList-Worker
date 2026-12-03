@@ -145,7 +145,7 @@ async function rateLimitMiddleware(c: any, next: () => Promise<void>) {
 // - **读到了但为空 / 非法 JSON** → 400（真正的客户端问题）；
 //   /api/fs/* 与 /api/share/* 空 body 仍是 400（对齐 Go 版必填 path）。
 // - 其余 /api/* 空 body 放行（兼容无 body 调用）。
-// 跳过：非 JSON content-type（multipart 上传等）、/api/task/*
+// 跳过：非 JSON content-type、使用文件 MIME 的分片上传、/api/task/*
 // （EdgeOne Schedules 定时调度，payload 由平台注入）与非 /api 路径。
 //
 // Hono 会缓存已读取的 body 文本（bodyCache.text），此处预读后
@@ -220,8 +220,19 @@ async function jsonBodyGuard(c: Context, next: () => Promise<void>) {
   // 显式跳过的路径：/api/task/*（EdgeOne Schedules 定时调度通道）。
   // 其 payload 由平台注入、鉴权走 matchCronSecret，语义独立于业务
   // 请求且历史上 body 可缺省；body 丢弃时也无需让调度通道可自愈，
-  // 保持宽松。其余端点一律校验。
+  // 保持宽松。
   if (path.startsWith("/api/task/")) {
+    return next()
+  }
+
+  // Multipart init/complete use headers. A chunk contains raw file bytes,
+  // and its MIME type does not imply that it is a complete JSON document.
+  if (
+    (method === "POST" &&
+      (path === "/api/fs/multipart/init" ||
+        path === "/api/fs/multipart/complete")) ||
+    (method === "PUT" && path === "/api/fs/multipart/chunk")
+  ) {
     return next()
   }
 

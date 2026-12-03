@@ -58,6 +58,7 @@ import {
   GOOGLE_UPLOAD_PREFIX,
   googleDriveChunkSize,
   googleDriveSnapshot,
+  googleDriveStorageRevision,
   googleDriveUploadExpired,
   openGoogleDriveUpload,
   putGoogleDriveChunk,
@@ -1489,11 +1490,11 @@ fsRouter.post("/multipart/init", async (c) => {
   const requestContext = getStorageRequestContext(c)
 
   try {
-    const resolved = await resolvePath(actualDir, c.env)
+    const hasD1 = await d1Driver.isAvailable(c.env)
+    const resolved = await resolvePath(actualDir, c.env, { fresh: hasD1 })
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
-    const hasD1 = await d1Driver.isAvailable(c.env)
     if (hasD1 && !isGoogleDriveDriver(resolved.storage!.driver)) {
       // Only Google Drive has session state shared between Worker isolates.
       return c.json({ code: 200, message: "success", data: null })
@@ -1536,7 +1537,10 @@ fsRouter.post("/multipart/init", async (c) => {
           owner: user.id ?? 0,
           path: rawPath,
           target,
-          storageId: resolved.storage!.id,
+          storageRevision: googleDriveStorageRevision(
+            resolved.storage!,
+            resolved.physical!,
+          ),
           size,
           chunkSize,
           mimeType,
@@ -1621,6 +1625,9 @@ fsRouter.put("/multipart/chunk", async (c) => {
     try {
       const upload = await readGoogleDriveSession(c.env, uploadId, user)
       if (!upload) return c.json(googleDriveUploadExpired)
+      const actualDir = getActualPath(user, splitUploadPath(upload.path).dir)
+      if (await deniedByMetaWriteAcl(c, user, [actualDir, upload.target]))
+        return permissionDenied(c)
       const body = await readBodyWithinLimit(c, true)
       if (!body.ok) return tooLargeResponse(c, body.limit, "Part")
       return c.json(
@@ -1790,8 +1797,21 @@ async function readGoogleDriveSession(
 ) {
   if (!user || !(await d1Driver.isAvailable(env))) return
   const upload = await getGoogleDriveUpload(env, id, user.id ?? 0)
-  if (upload && getActualPath(user, upload.path) === upload.target)
+  if (!upload || getActualPath(user, upload.path) !== upload.target) return
+
+  // Storage changes can be saved by another isolate while an upload is open.
+  const { dir } = splitUploadPath(upload.path)
+  const resolved = await resolvePath(getActualPath(user, dir), env, {
+    fresh: true,
+  }).catch(() => undefined)
+  if (
+    resolved?.storage &&
+    isGoogleDriveDriver(resolved.storage.driver) &&
+    upload.storage_revision ===
+      googleDriveStorageRevision(resolved.storage, resolved.physical!)
+  ) {
     return upload
+  }
 }
 
 // ---- 归档（Archive）----

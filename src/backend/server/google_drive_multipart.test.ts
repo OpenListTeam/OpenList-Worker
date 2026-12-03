@@ -3,8 +3,7 @@ import { test } from "node:test"
 import { Hono } from "hono"
 import { saveDb } from "../internal/model/db"
 import { getGoogleDriveUpload } from "../internal/upload/google-drive"
-import { fsRouter } from "./fs"
-import { publicRouter } from "./public"
+import { setupRouter } from "./router"
 
 test("Google Drive multipart upload persists progress and resumes partial chunks", async (t) => {
   const sqlite = await import("node:sqlite").catch(() => null)
@@ -84,6 +83,7 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   let googleOffset = 0
   let googleSize = size
   const ranges: string[] = []
+  const destinations: Array<{ parent: string; mimeType: string | null }> = []
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === "https://oauth2.googleapis.com/token") {
       return Response.json({ access_token: "test", expires_in: 3600 })
@@ -91,6 +91,11 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     const headers = new Headers(init.headers)
     if (init.method === "POST") {
       assert.match(url, /uploadType=resumable/)
+      const { parents } = JSON.parse(String(init.body))
+      destinations.push({
+        parent: parents[0],
+        mimeType: headers.get("X-Upload-Content-Type"),
+      })
       googleSize = Number(headers.get("X-Upload-Content-Length"))
       googleOffset = 0
       starts++
@@ -121,10 +126,11 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     })
   })
 
+  const api = new Hono()
+  setupRouter(api)
   const app = new Hono()
-  app.route("/fs", fsRouter)
-  app.route("/public", publicRouter)
-  const settings = await app.request("/public/settings", {}, env)
+  app.route("/api", api)
+  const settings = await app.request("/api/public/settings", {}, env)
   assert.equal((await settings.json()).data.multipart_enabled, "true")
 
   async function request(
@@ -134,7 +140,7 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     body?: BodyInit,
   ) {
     const res = await app.request(
-      `/fs/multipart/${route}`,
+      `/api/fs/multipart/${route}`,
       {
         method,
         headers: { Authorization: token, ...headers },
@@ -144,8 +150,11 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     )
     return res.json()
   }
-  const init = (file = "/drive/file.bin", bytes = size) =>
+  const init = (file = "/drive/file.json", bytes = size) =>
     request("init", "POST", {
+      "Content-Type": file.endsWith(".json")
+        ? "application/json"
+        : "application/octet-stream",
       "File-Path": encodeURIComponent(file),
       "Last-Modified": "12345",
       "X-File-Size": String(bytes),
@@ -163,10 +172,14 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
   const first = await init()
   assert.equal(first.code, 200, JSON.stringify(first))
   const id = first.data.upload_id
+  assert.equal(destinations[0].mimeType, "application/json")
   assert.equal(first.data.chunk_size, chunkSize)
   assert.ok(!JSON.stringify(first).includes(sessionUrl))
   assert.equal(await getGoogleDriveUpload(env, id, 42), undefined)
-  const uploadHeaders = { "X-Upload-Id": id }
+  const uploadHeaders = {
+    "X-Upload-Id": id,
+    "Content-Type": "application/json",
+  }
   const chunk = (index: number, length: number) =>
     request(
       "chunk",
@@ -241,4 +254,52 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     ranges.at(-1),
     `bytes ${largeSize - chunkSize}-${largeSize - 1}/${largeSize}`,
   )
+
+  // The request binding can still have the old configuration cached while
+  // an administrator updates the same storage from a different binding.
+  const updated = await app.request(
+    "/api/admin/storage/update",
+    {
+      method: "POST",
+      headers: { Authorization: token, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: 1,
+        addition: JSON.stringify({
+          refresh_token: "test",
+          use_online_api: false,
+          root_folder_id: "new-root",
+        }),
+      }),
+    },
+    { ...env, DB: binding() },
+  )
+  assert.equal((await updated.json()).code, 200)
+  const outdatedHeaders = { "X-Upload-Id": next.upload_id }
+  const rangeCount = ranges.length
+  assert.equal(
+    (await request("status?upload_id=" + next.upload_id, "GET")).code,
+    410,
+  )
+  assert.equal((await request("complete", "POST", outdatedHeaders)).code, 410)
+  assert.equal(
+    (
+      await request(
+        "chunk",
+        "PUT",
+        {
+          ...outdatedHeaders,
+          "X-Chunk-Index": "0",
+        },
+        new Uint8Array(chunkSize),
+      )
+    ).code,
+    410,
+  )
+  assert.equal(ranges.length, rangeCount)
+
+  const relocated = await init()
+  assert.equal(relocated.code, 200)
+  assert.equal(relocated.data.resumed, false)
+  assert.notEqual(relocated.data.upload_id, next.upload_id)
+  assert.equal(destinations.at(-1)?.parent, "new-root")
 })

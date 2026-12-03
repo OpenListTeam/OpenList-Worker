@@ -16,6 +16,7 @@ export interface GoogleDriveUpload {
   owner: number
   path: string
   target: string
+  storage_revision: string
   size: number
   chunk_size: number
   mime_type: string
@@ -27,6 +28,13 @@ export function googleDriveChunkSize(requested: number, limit: number): number {
   return (
     Math.floor(Math.min(requested, limit) / CHUNK_ALIGNMENT) * CHUNK_ALIGNMENT
   )
+}
+
+export function googleDriveStorageRevision(
+  storage: { id: number; modified?: string },
+  physicalDir: string,
+): string {
+  return JSON.stringify([storage.id, storage.modified ?? "", physicalDir])
 }
 
 export function googleDriveSnapshot(s: GoogleDriveUpload): MultipartSnapshot {
@@ -67,7 +75,7 @@ export async function openGoogleDriveUpload(
     owner: number
     path: string
     target: string
-    storageId: number
+    storageRevision: string
     size: number
     chunkSize: number
     mimeType: string
@@ -79,7 +87,7 @@ export async function openGoogleDriveUpload(
     owner,
     path,
     target,
-    storageId,
+    storageRevision,
     size,
     chunkSize,
     mimeType,
@@ -90,7 +98,7 @@ export async function openGoogleDriveUpload(
     owner,
     path,
     target,
-    storageId,
+    storageRevision,
     size,
     identity || crypto.randomUUID(),
   ])
@@ -121,8 +129,8 @@ export async function openGoogleDriveUpload(
   // Concurrent init requests may create two Google sessions. Both callers use
   // the same saved session, and Google expires the unused one.
   const [session] = await d1Driver.query!(
-    `INSERT INTO google_drive_uploads (id, resume_key, owner, path, target, size, chunk_size, mime_type, url, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO google_drive_uploads (id, resume_key, owner, path, target, storage_revision, size, chunk_size, mime_type, url, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(resume_key) WHERE uploaded < size
      DO UPDATE SET resume_key = excluded.resume_key RETURNING *`,
     [
@@ -131,6 +139,7 @@ export async function openGoogleDriveUpload(
       owner,
       path,
       target,
+      storageRevision,
       size,
       chunkSize,
       mimeType,

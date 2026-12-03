@@ -543,6 +543,7 @@ publicRouter.get("/settings", async (c) => {
     if (s.key && s.value !== undefined) {
       if (!PUBLIC_SETTING_KEYS.has(s.key)) return
       if (SENSITIVE_KEY.test(s.key)) return
+      if (s.key === "multipart_enabled" && !hasD1) return
       settingsObj[s.key] = s.value
       // Handle legacy key alias
       if (s.key === "site_title") {

@@ -56,6 +56,7 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
       owner INTEGER NOT NULL,
       path TEXT NOT NULL,
       target TEXT NOT NULL,
+      storage_revision TEXT NOT NULL,
       size INTEGER NOT NULL,
       chunk_size INTEGER NOT NULL,
       mime_type TEXT NOT NULL,
