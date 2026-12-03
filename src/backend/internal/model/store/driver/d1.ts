@@ -52,6 +52,7 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
     ...buildDdl("sqlite", env),
     `CREATE TABLE IF NOT EXISTS google_drive_uploads (
       id TEXT PRIMARY KEY,
+      resume_key TEXT NOT NULL,
       owner INTEGER NOT NULL,
       path TEXT NOT NULL,
       target TEXT NOT NULL,
@@ -63,6 +64,8 @@ async function ensureSchema(db: any, env?: any): Promise<void> {
       locked_until INTEGER NOT NULL DEFAULT 0,
       expires_at INTEGER NOT NULL
     )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS google_drive_uploads_receiving_key
+     ON google_drive_uploads (resume_key) WHERE uploaded < size`,
   ]) {
     await db.prepare(ddl).run()
   }

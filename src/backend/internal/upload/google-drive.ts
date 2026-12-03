@@ -85,7 +85,7 @@ export async function openGoogleDriveUpload(
     mimeType,
     identity,
   } = input
-  // Bind the resumable ID to this owner, destination and selected file.
+  // Match unfinished uploads for this owner, destination and selected file.
   const key = JSON.stringify([
     owner,
     path,
@@ -98,14 +98,19 @@ export async function openGoogleDriveUpload(
     "SHA-256",
     new TextEncoder().encode(key),
   )
-  const id =
-    GOOGLE_UPLOAD_PREFIX +
-    Array.from(new Uint8Array(digest), (b) =>
-      b.toString(16).padStart(2, "0"),
-    ).join("")
-  const existing = await getGoogleDriveUpload(env, id, owner)
+  const resumeKey = Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("")
+  const [existing] = await d1Driver.query!(
+    `SELECT * FROM google_drive_uploads
+     WHERE resume_key = ? AND owner = ? AND uploaded < size AND expires_at > ?`,
+    [resumeKey, owner, Date.now()],
+    env,
+  )
   if (existing) return { ...googleDriveSnapshot(existing), resumed: true }
 
+  // Keep each upload ID valid for retries, even after a new upload starts.
+  const id = GOOGLE_UPLOAD_PREFIX + crypto.randomUUID()
   const url = await create()
   const now = Date.now()
   await d1Driver.execute!(
@@ -115,11 +120,14 @@ export async function openGoogleDriveUpload(
   )
   // Concurrent init requests may create two Google sessions. Both callers use
   // the same saved session, and Google expires the unused one.
-  const [created] = await d1Driver.query!(
-    `INSERT INTO google_drive_uploads (id, owner, path, target, size, chunk_size, mime_type, url, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING *`,
+  const [session] = await d1Driver.query!(
+    `INSERT INTO google_drive_uploads (id, resume_key, owner, path, target, size, chunk_size, mime_type, url, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(resume_key) WHERE uploaded < size
+     DO UPDATE SET resume_key = excluded.resume_key RETURNING *`,
     [
       id,
+      resumeKey,
       owner,
       path,
       target,
@@ -131,10 +139,9 @@ export async function openGoogleDriveUpload(
     ],
     env,
   )
-  const session = created ?? (await getGoogleDriveUpload(env, id, owner))
   if (!session)
     throw new Error("Google Drive upload session could not be saved")
-  return { ...googleDriveSnapshot(session), resumed: !created }
+  return { ...googleDriveSnapshot(session), resumed: session.id !== id }
 }
 
 function googleProgress(response: Response, size: number): number {

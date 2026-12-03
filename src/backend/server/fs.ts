@@ -10,6 +10,7 @@ import {
   copyItems,
   putItem,
   getDriver,
+  isGoogleDriveDriver,
 } from "../internal/op/storage"
 import { resolveShare } from "../internal/op/share"
 import { resolvePath } from "../internal/model/db"
@@ -1492,8 +1493,13 @@ fsRouter.post("/multipart/init", async (c) => {
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
+    const hasD1 = await d1Driver.isAvailable(c.env)
+    if (hasD1 && !isGoogleDriveDriver(resolved.storage!.driver)) {
+      // Only Google Drive has session state shared between Worker isolates.
+      return c.json({ code: 200, message: "success", data: null })
+    }
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
-    if (driver instanceof GoogleDrive && (await d1Driver.isAvailable(c.env))) {
+    if (hasD1 && driver instanceof GoogleDrive) {
       const target = getActualPath(user, rawPath)
       try {
         validateDirPath(dir)
@@ -1541,7 +1547,7 @@ fsRouter.post("/multipart/init", async (c) => {
       )
       return c.json({ code: 200, message: "success", data })
     }
-    if (typeof (driver as any).createUploadSession !== "function") {
+    if (hasD1 || typeof (driver as any).createUploadSession !== "function") {
       // 存储不支持分片：返回 data:null，前端自动回退到流式上传
       return c.json({ code: 200, message: "success", data: null })
     }

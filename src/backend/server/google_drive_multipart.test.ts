@@ -56,6 +56,20 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
             use_online_api: false,
           }),
         },
+        {
+          id: 2,
+          mount_path: "/weiyun",
+          driver: "WeiYun",
+          disabled: false,
+          addition: "{}",
+        },
+        {
+          id: 3,
+          mount_path: "/123pan",
+          driver: "123Pan",
+          disabled: false,
+          addition: "{}",
+        },
       ],
       shares: [],
     },
@@ -78,6 +92,7 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     if (init.method === "POST") {
       assert.match(url, /uploadType=resumable/)
       googleSize = Number(headers.get("X-Upload-Content-Length"))
+      googleOffset = 0
       starts++
       return new Response(null, { headers: { Location: sessionUrl } })
     }
@@ -136,6 +151,15 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
       "X-File-Size": String(bytes),
       "X-Chunk-Size": String(2 * chunkSize),
     })
+  for (const file of ["/weiyun/file.bin", "/123pan/file.bin"]) {
+    assert.deepEqual(await init(file), {
+      code: 200,
+      message: "success",
+      data: null,
+    })
+  }
+  assert.equal(starts, 0)
+
   const first = await init()
   assert.equal(first.code, 200, JSON.stringify(first))
   const id = first.data.upload_id
@@ -178,6 +202,26 @@ test("Google Drive multipart upload persists progress and resumes partial chunks
     `bytes ${chunkSize / 2}-${chunkSize - 1}/${size}`,
     `bytes ${chunkSize}-${size - 1}/${size}`,
   ])
+
+  // Starting the same file again creates a new upload, while clients with
+  // the previous ID can still retry their final chunk or completion request.
+  const uploads = await Promise.all([init(), init()])
+  assert.deepEqual(
+    uploads.map((response) => response.code),
+    [200, 200],
+  )
+  const [next, duplicate] = uploads.map((response) => response.data)
+  assert.notEqual(next.upload_id, id)
+  assert.equal(next.upload_id, duplicate.upload_id)
+  assert.equal(next.state, "receiving")
+  assert.equal(next.received_bytes, 0)
+  assert.notEqual(next.resumed, duplicate.resumed)
+  assert.equal((await chunk(1, 3)).data.state, "completed")
+  assert.equal(
+    (await request("complete", "POST", uploadHeaders)).data.state,
+    "completed",
+  )
+
   const largeSize = 3 * 1024 ** 3
   const large = await init("/drive/large.bin", largeSize)
   assert.equal(large.data.total_chunks, 3072)
