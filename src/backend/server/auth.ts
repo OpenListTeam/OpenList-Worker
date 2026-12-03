@@ -664,6 +664,22 @@ export const meUpdateHandler = async (c: any) => {
     await setUserPassword(user, body.password.trim())
   }
 
+  if (typeof body.sso_id === "string") {
+    const newSsoId = body.sso_id.trim()
+    if (newSsoId !== "") {
+      const exists = db.users.some(
+        (u: any) => u.id !== user.id && u.sso_id === newSsoId,
+      )
+      if (exists) {
+        return c.json(
+          { code: 400, message: "SSO ID already bound to another user", data: null },
+          400,
+        )
+      }
+    }
+    user.sso_id = newSsoId
+  }
+
   await saveDb(db, c.env)
   return c.json({ code: 200, message: "success", data: null })
 }

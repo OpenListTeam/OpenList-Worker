@@ -214,16 +214,18 @@ async function autoRegister(db: any, username: string, ssoId: string): Promise<a
   return user
 }
 
-function postMessageHtml(field: string, value: string): string {
+function postMessageResponse(c: any, field: string, value: string) {
   const safe = String(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")
-  return `<!DOCTYPE html>
+  const nonce = crypto.randomUUID().replace(/-/g, "")
+  c.header("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'`)
+  return c.html(`<!DOCTYPE html>
 <head></head>
 <body>
-<script>
-window.opener.postMessage({"${field}":"${safe}"}, "*")
-window.close()
+<script nonce="${nonce}">
+window.opener.postMessage({"${field}":"${safe}"}, "*");
+window.close();
 </script>
-</body>`
+</body>`)
 }
 
 // GET /api/auth/sso?method=sso_get_token | get_sso_id
@@ -398,7 +400,7 @@ ssoRouter.get("/sso_callback", async (c) => {
         }
         tokenResp = await fetch(tokenUrl, {
           method: "POST",
-          headers: { Accept: "application/json" },
+          headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
           body: new URLSearchParams(form).toString(),
         })
       }
@@ -408,7 +410,7 @@ ssoRouter.get("/sso_callback", async (c) => {
         throw new Error(`token exchange failed: ${tokenData.error || tokenResp.status}`)
       }
 
-      const headers: Record<string, string> = { Accept: "application/json" }
+      const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "node" }
       if (platform === "Dingtalk") {
         headers["x-acs-dingtalk-access-token"] = accessToken
       } else {
@@ -427,7 +429,7 @@ ssoRouter.get("/sso_callback", async (c) => {
       if (useCompat) {
         return c.redirect(`${apiOrigin(c)}/@manage?sso_id=${encodeURIComponent(userID)}`, 302)
       }
-      return c.html(postMessageHtml("sso_id", userID))
+      return postMessageResponse(c, "sso_id", userID)
     }
 
     // sso_get_token
@@ -444,7 +446,7 @@ ssoRouter.get("/sso_callback", async (c) => {
     if (useCompat) {
       return c.redirect(`${apiOrigin(c)}/@login?token=${encodeURIComponent(token)}`, 302)
     }
-    return c.html(postMessageHtml("token", token))
+    return postMessageResponse(c, "token", token)
   } catch (e: any) {
     return c.text(e.message || "SSO error", 500)
   }
