@@ -514,6 +514,7 @@ adminRouter.get("/driver/names", (c) => {
       "QuarkUcTv",
       "123Pan",
       "BaiduNetdisk",
+      "BaiduPhoto",
       "115Open",
       "GitHub API",
       "Thunder",
@@ -1376,6 +1377,70 @@ const driverConfigs: Record<string, any> = {
       no_upload: false,
       need_ms: false,
       default_root: "/",
+    },
+  },
+  // 一刻相册（BaiduPhoto）：后端驱动见 drivers/baidu_photo，对齐 Go
+  // drivers/baidu_photo/meta.go：Name=BaiduPhoto、LocalSort=true、
+  // LinkCacheMode=UA（无 OnlyProxy / DefaultRoot）。
+  // 通过 admin/storage/create 创建时必须传 driver="BaiduPhoto"（精确
+  // 命中本键后不会落入 startsWith("baidu") → BaiduNetdisk 的别名规则）。
+  BaiduPhoto: {
+    name: "BaiduPhoto",
+    default_mount_path: "/baiduphoto",
+    common: [
+      ...BASE_FIELDS,
+      ENABLE_SIGN_FIELD,
+      DISABLE_INDEX_FIELD,
+      ...buildProxyFields("BaiduPhoto"),
+      DISABLE_PROXY_SIGN_FIELD,
+      SEED_POLICY_FIELD,
+    ],
+    additional: [
+      {
+        name: "cookie",
+        type: "text",
+        default: "",
+        required: true,
+        help: "一刻相册网页版 Cookie（登录 photo.baidu.com 后从请求头复制，需含 BDUSS/STOKEN 等登录态）",
+      },
+      {
+        name: "show_type",
+        type: "select",
+        options: "root,root_only_album,root_only_file",
+        default: "root",
+        required: false,
+        help: "根目录展示内容：root 同时展示相册与文件，root_only_album 仅相册，root_only_file 仅文件",
+      },
+      {
+        name: "album_id",
+        type: "string",
+        default: "",
+        required: false,
+      },
+      {
+        name: "delete_origin",
+        type: "bool",
+        default: "false",
+        required: false,
+        help: "上传到相册后是否删除原文件",
+      },
+      {
+        name: "upload_thread",
+        type: "string",
+        default: "3",
+        required: false,
+        help: "1<=thread<=32",
+      },
+    ],
+    config: {
+      name: "BaiduPhoto",
+      local_sort: true,
+      only_local: false,
+      only_proxy: false,
+      no_cache: false,
+      no_upload: false,
+      need_ms: false,
+      default_root: "",
     },
   },
   "115Open": {

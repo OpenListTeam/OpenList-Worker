@@ -111,7 +111,10 @@ export class ClientBaiduPhoto {
   }
 
   async uInfo(): Promise<{ youa_id?: string }> {
-    return this.requestJson(USER_API_URL + "/getuinfo", "GET")
+    // requestJson 的签名是 (method, url)；此前两个实参写反，导致
+    // request() 内部对 "GET" 调 new URL() 而抛出 "Invalid URL string."，
+    // 存储创建/列目录全部失败。
+    return this.requestJson("GET", USER_API_URL + "/getuinfo")
   }
 
   private async getBDStoken(): Promise<string> {

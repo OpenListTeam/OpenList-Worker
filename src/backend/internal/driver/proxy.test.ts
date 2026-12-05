@@ -176,6 +176,32 @@ test("driverMustProxyForStorage：bunny_storage 按 CDN 配置条件判定", () 
   assert.equal(driverMustProxyForStorage({ driver: "local" }), true)
 })
 
+test("driverMustProxyForStorage：Quark 驱动 variant=UC 强制代理（对齐 Go quark_uc）", () => {
+  const ucStorage = {
+    driver: "Quark",
+    addition: JSON.stringify({ variant: "UC", cookie: "x" }),
+  }
+  const quarkStorage = {
+    driver: "Quark",
+    addition: JSON.stringify({ variant: "Quark", cookie: "x" }),
+  }
+  // Go drivers/quark_uc（注册名 "UC"）是 OnlyProxy：UC 下载直链要求登录 Cookie，
+  // 302 直连会被上游以 "require login" 拒绝
+  assert.equal(driverMustProxyForStorage(ucStorage), true)
+  assert.equal(
+    driverMustProxyForStorage(ucStorage, "Quark"),
+    true,
+  )
+  // Quark 官方变体的直链是预签名地址，维持 302 行为
+  assert.equal(driverMustProxyForStorage(quarkStorage), false)
+  // resolveProxyDecision 全链路同样生效
+  const decision = resolveProxyDecision(ucStorage, "Quark", false)
+  assert.equal(decision.mode, "native_proxy")
+  assert.equal(decision.source, "force")
+  const quarkDecision = resolveProxyDecision(quarkStorage, "Quark", false)
+  assert.equal(quarkDecision.mode, "302_redirect")
+})
+
 test("canUseProxyEndpoint：对齐 Go canProxy（/p 端点准入）", () => {
   const storage = { driver: "Onedrive", addition: "{}" }
   const gate = (over: any = {}) =>

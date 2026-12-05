@@ -647,8 +647,14 @@ export class Yun139ApiClient {
   private async ensureAuthorization(): Promise<void> {
     const authorization = (this.addition.authorization || "").trim()
     if (authorization) {
+      // 浏览器抓包复制下来的值通常带 "Basic " 前缀。request() 统一用
+      // getAuthString()（可剥离前缀）拼 Authorization 头，因此这里直接
+      // 归一化掉前缀即可，不再硬性报错——否则 storage/create 会直接失败，
+      // 而同样输入在请求路径上明明是可用的。
       if (/^basic\s/i.test(authorization)) {
-        throw new Error("authorization should not include Basic prefix")
+        this.addition.authorization = authorization
+          .replace(/^basic\s/i, "")
+          .trim()
       }
       return
     }

@@ -118,7 +118,9 @@
   // ===========================================================================
   //
   // ▶ 方案 A：KV（默认启用，免费额度大、最通用）
-  //  "kv_namespaces": [{ "binding": "KV" }],
+  // 本地 wrangler dev 使用 Miniflare 内置 KV 模拟，无需 Cloudflare 账号；
+  // 远程部署时需在 Cloudflare Dashboard 创建并填入 namespace id。
+  "kv_namespaces": [{ "binding": "KV", "id": "local-dev-kv" }],
   //
   // ▶ 方案 B：D1（关系型，可与 Go 后端共享库）
   // "d1_databases": [

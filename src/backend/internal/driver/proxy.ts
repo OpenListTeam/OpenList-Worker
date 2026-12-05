@@ -224,6 +224,20 @@ function bunnyStorageNeedsProxy(storage: any): boolean {
   return zone !== "" && cdn === ""
 }
 
+/**
+ * quark 驱动的 UC 变体是否必须代理。
+ *
+ * Go 侧 drivers/quark_uc/meta.go 注册名 "UC"，属于 OnlyProxy（MustProxy）：
+ * UC 网盘的下载直链（dl-pc-*.pds.uc.cn）要求登录态（Cookie），浏览器 302
+ * 直连会被上游以 "require login [auth not found]" 拒绝。本仓库把 Quark 与 UC
+ * 合并为 "Quark" 驱动的 variant 字段，UC 变体需继承同样的 MustProxy 能力；
+ * Quark 官方变体的直链是预签名 CDN 地址，维持 Go 侧 drivers/quark 的 302 行为。
+ */
+function quarkStorageNeedsProxy(storage: any): boolean {
+  const addition = parseAdditionLoose(storage?.addition)
+  return String(addition.variant ?? "").trim().toLowerCase() === "uc"
+}
+
 /** 存储感知的 MustProxy 判定（Go: storage.Config().MustProxy()） */
 export function driverMustProxyForStorage(
   storage: any,
@@ -232,6 +246,7 @@ export function driverMustProxyForStorage(
   const norm = normalizeDriverName(driver ?? storage?.driver)
   if (DRIVER_FORCE_PROXY.has(norm)) return true
   if (norm === "bunnystorage") return bunnyStorageNeedsProxy(storage)
+  if (norm === "quark") return quarkStorageNeedsProxy(storage)
   return false
 }
 
