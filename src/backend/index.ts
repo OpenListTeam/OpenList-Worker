@@ -9,6 +9,11 @@ import {
 } from "./server/assets"
 import { webdavRouter } from "./server/webdav"
 import { s3Router } from "./server/s3"
+import {
+  checkRateLimit,
+  clientIp,
+  matchRule,
+} from "./server/rate-limit"
 import { setEnvCtx } from "./internal/model/db"
 import { embyRouter, subsonicRouter } from "./server/emby"
 import { getStoreConfigErrorDetail } from "./internal/model/store/backend"
@@ -100,10 +105,35 @@ app.use("*", async (c, next) => {
 
   setEnvCtx(env)
 
+  const { pathname } = new URL(c.req.url)
+
+  // 边缘限流：必须放在「存储配置错误拦截」之前。
+  // 被限流的请求若先走 getStoreConfigErrorDetail，每次都要读一次 D1/KV 配置，
+  // 限流反而成了放大器。放在这里，超限请求在触碰存储之前就被挡掉，
+  // Worker 只付出一次 Cache API 读的代价。
+  // 未命中任何规则（绝大多数业务请求）时 matchRule 同步返回 null，零开销。
+  const rlRule = matchRule(pathname, c.req.method)
+  if (rlRule) {
+    const rl = await checkRateLimit(c, rlRule)
+    if (!rl.ok) {
+      console.warn(
+        `[rate-limit] ${rlRule.name} exceeded for ${clientIp(c)} on ${pathname}`,
+      )
+      return c.json(
+        {
+          code: 429,
+          message: "Too Many Requests",
+          data: null,
+        },
+        429,
+        { "Retry-After": String(rl.retryAfter) },
+      )
+    }
+  }
+
   // 存储配置错误全局拦截：任何依赖持久化的 API 都应立即得到明确错误，
   // 而不是静默退回内存模式（表现为「操作成功但数据丢失」）。
   // 静态资源与 SPA 壳放行，保证前端能加载并展示该错误。
-  const { pathname } = new URL(c.req.url)
   const exempt =
     isStaticOrShell(pathname, c.req.header("accept") || "", c.req.method) ||
     isDiagnosticPath(pathname) ||
@@ -205,7 +235,7 @@ app.all("*", async (c) => {
       // 只对 HTML 入口 no-cache（JS/CSS 带 hash 可安全长期缓存）。
       if (url.pathname === "/" || url.pathname === "/index.html") {
         const headers = new Headers(res.headers)
-        headers.set("Cache-Control", "no-cache, must-revalidate")
+        headers.set("Cache-Control", "public, max-age=0, s-maxage=60, stale-while-revalidate=600")
         headers.set("Content-Type", "text/html; charset=utf-8")
         // 未配置 ASSET_URLS 时零开销直通：不改写 HTML，流式透传响应体
         if (!isCdnConfigured(env)) {
@@ -240,7 +270,7 @@ app.all("*", async (c) => {
     const headers = new Headers(rootRes.headers)
     headers.set("Content-Type", "text/html; charset=utf-8")
     // HTML 入口必须 no-cache，否则新版本部署后旧 HTML 仍引用旧 hash 的 JS/CSS
-    headers.set("Cache-Control", "no-cache, must-revalidate")
+    headers.set("Cache-Control", "public, max-age=0, s-maxage=60, stale-while-revalidate=600")
     // 只有「已配置 CDN + 2xx + GET/HEAD」才改写 HTML，其余情况一律
     // 「状态码 + headers + body 流」原样透传：
     //   - 未配置 ASSET_URLS：零开销直通，不把 body 读成字符串再重建响应
@@ -287,7 +317,7 @@ app.all("*", async (c) => {
     return c.body(html, 200, {
       "Content-Type": "text/html; charset=utf-8",
       // HTML 入口必须 no-cache，否则新版本部署后旧 HTML 仍引用旧 hash 的 JS/CSS
-      "Cache-Control": "no-cache, must-revalidate",
+      "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
     })
   }
   return c.text("404 Not Found", 404)

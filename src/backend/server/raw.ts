@@ -668,6 +668,36 @@ rawRouter.get("/*", async (c) => {
               (fileItem?.is_dir
                 ? "该条目是文件夹，不可作为文件下载。"
                 : "该存储驱动未返回下载链接（raw_url 为空）。")
+
+            // 存储侧明确报错时（如 123 网盘「自用下载流量不足」），前端
+            // Markdown / 文本 / 图片预览器走 axios|fetch，只看 HTTP 状态码，
+            // 非 2xx 一律显示 “Request failed with status code 404”，把 body
+            // 里的真实原因整个丢掉，用户只能看到「打不开」。
+            // 这里对「预览类请求」回 200 + 可读原因，让原因直接渲染在预览面板；
+            // 浏览器直接下载（sec-fetch-mode: navigate）仍回 404，避免把错误
+            // 说明当成文件存到本地。
+            const secMode = (c.req.header("sec-fetch-mode") || "").toLowerCase()
+            const accept = (c.req.header("accept") || "").toLowerCase()
+            const wantsReadable = Boolean(
+              fileItem?.raw_url_error &&
+                (secMode === "cors" ||
+                  secMode === "no-cors" ||
+                  accept.includes("text/markdown") ||
+                  accept.includes("text/plain") ||
+                  c.req.query("preview") === "1"),
+            )
+            if (wantsReadable) {
+              c.header("Content-Type", "text/plain; charset=utf-8")
+              c.header("Cache-Control", "no-store")
+              return c.body(
+                `无法读取该文件 / Cannot read this file\n\n` +
+                  `路径 Path: ${reqPath}\n` +
+                  `存储 Driver: ${resolved.storage.driver}\n\n` +
+                  `原因 Reason:\n${detail}\n`,
+                200,
+              )
+            }
+
             return c.text(
               `File not found or no download link available: ${reqPath}\n${detail}`,
               404,
