@@ -1,4 +1,5 @@
 import { Hono } from "hono"
+import { safeErrorMessage } from "./pkg/errs"
 import { setupRouter } from "./server/router"
 import { rawRouter } from "./server/raw"
 import {
@@ -168,6 +169,41 @@ app.use("*", async (c, next) => {
   }
 
   await next()
+})
+
+/**
+ * 全局兜底错误处理。
+ *
+ * Hono 默认把未捕获异常变成纯文本 "Internal Server Error"：前端只能显示
+ * 「站点出错」，用户既无法判断是驱动限流、D1 超时还是其它问题，排查时也拿不到
+ * 任何线索（线上表现就是「时不时出现 Internal server error」）。
+ *
+ * 这里改成：
+ *   - console.error 打印完整堆栈（wrangler tail / Logpush 可抓）；
+ *   - API 与下载端点返回结构化 JSON，message 经 safeErrorMessage 脱敏后给出
+ *     可读原因（截断、屏蔽堆栈与绝对路径）；
+ *   - 其它路径（页面导航）保持纯文本，不改变既有行为。
+ *
+ * 安全：绝不把 err.stack 或原始 message 直接回给客户端。
+ */
+app.onError((err, c) => {
+  let path = ""
+  try {
+    path = new URL(c.req.url).pathname
+  } catch {
+    // 忽略：URL 解析失败时按非 API 处理
+  }
+  console.error(`[unhandled] ${c.req.method} ${path}:`, (err as any)?.stack || err)
+
+  const isDataEndpoint =
+    path.startsWith("/api/") || path.startsWith("/d/") || path.startsWith("/p/")
+  if (isDataEndpoint) {
+    return c.json(
+      { code: 500, message: safeErrorMessage(err), data: null },
+      500,
+    )
+  }
+  return c.text("Internal Server Error", 500)
 })
 
 // 在 Serverless 环境中，所有逻辑都是无状态的且由请求触发。
