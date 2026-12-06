@@ -1050,6 +1050,38 @@ fsRouter.post("/add_offline_download", async (c) => {
   )
 })
 
+/**
+ * 搜索结果里不应外泄的驱动内部字段。
+ *
+ * `/fs/search` 是把 `search()` 的返回值（`SearchResultItem extends FileItem`）
+ * 直接序列化返回的，而 FileItem 带有驱动内部字段：
+ *
+ *   - `raw_url_headers`：下载直链必须携带的鉴权头（WebDAV Basic、云盘 Cookie /
+ *     自定义 UA 等）。一旦随 API 响应外泄，持有者可以**绕过 OpenList 直连上游
+ *     存储**，等于把网盘凭据交给了调用方。guest 启用时匿名访客即可读到，
+ *     属于实打实的凭据泄露（上游 issue #204）。
+ *   - `raw_url_error`：驱动拿链接失败时的原文，常包含上游内部地址与错误细节。
+ *
+ * `/fs/get`、`/fs/list` 走的是白名单字段拼装，不受影响；只有搜索这条路径
+ * 直接透传对象，因此在这里统一剥离。
+ */
+const INTERNAL_ITEM_FIELDS = ["raw_url_headers", "raw_url_error"] as const
+
+export function stripInternalItemFields(item: any): any {
+  if (!item || typeof item !== "object") return item
+  const out: any = { ...item }
+  for (const k of INTERNAL_ITEM_FIELDS) delete out[k]
+  // 部分驱动会在 related 里挂同上结构，递归同样剥离
+  if (Array.isArray(out.related)) out.related = out.related.map(stripInternalItemFields)
+  return out
+}
+
+export function stripInternalSearchFields(result: any): any {
+  if (!result || typeof result !== "object") return result
+  if (!Array.isArray(result.content)) return result
+  return { ...result, content: result.content.map(stripInternalItemFields) }
+}
+
 fsRouter.post("/search", async (c) => {
   const user = await getUserFromContext(c)
   if (!user || user.disabled) {
@@ -1072,7 +1104,11 @@ fsRouter.post("/search", async (c) => {
       },
       c.env,
     )
-    return c.json({ code: 200, message: "success", data: result })
+    return c.json({
+      code: 200,
+      message: "success",
+      data: stripInternalSearchFields(result),
+    })
   } catch (e: any) {
     return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
   }

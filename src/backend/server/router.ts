@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import type { Context } from "hono"
 import { cors } from "hono/cors"
 import { getDb, getKvStatus } from "../internal/model/db"
+import { getStoreConfigErrorDetail } from "../internal/model/store/backend"
 import {
   isServerlessRuntime,
   NO_STORAGE_MESSAGE,
@@ -453,11 +454,29 @@ export function setupRouter(app: Hono) {
     // unhealthy so monitors and the UI both surface it.
     const serverless = isServerlessRuntime(c.env)
     if (!kv?.configured) {
-      checks.persistence.mode = serverless ? "unavailable" : "memory"
-      if (serverless) {
+      // 「没有 KV」不等于「没有持久化」。
+      //
+      // 纯 D1 / MySQL / Durable Objects 部署按设计不绑 KV，业务数据与密钥都走
+      // getStorageBackend()（D1 等），完全正常；只看 KV 会把这类健康部署判成
+      // unavailable 并回 503，误导 uptime 探活与排障（上游 issue #206）。
+      // 因此这里先探测**实际**存储驱动：只有在它同样不可用时才判不健康。
+      let storeError: { message?: string | null; code?: string | null } | null = null
+      try {
+        storeError = await getStoreConfigErrorDetail(c.env)
+      } catch (err: any) {
+        storeError = { message: err?.message || String(err) }
+      }
+      if (!storeError?.message) {
+        // 非 KV 驱动可用：持久化是健康的，只是不经过 KV
+        checks.persistence.mode = "driver"
+        checks.persistence.connected = true
+        checks.persistence.platform = checks.persistence.platform ?? "non-kv"
+      } else if (serverless) {
+        checks.persistence.mode = "unavailable"
         checks.persistence.note = NO_STORAGE_MESSAGE
         healthy = false
       } else {
+        checks.persistence.mode = "memory"
         checks.persistence.note =
           "No persistence configured — changes are ephemeral"
       }
