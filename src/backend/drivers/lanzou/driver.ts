@@ -7,7 +7,7 @@ import {
 } from "../../internal/driver/base"
 import { sortFileItems } from "../../internal/driver/sort"
 import { LanzouAddition, LanzouFileOrFolder } from "./types"
-import { LanzouClient } from "./util"
+import { LanzouClient, parseLanzouShareInput } from "./util"
 import { mustParseTime, sizeStrToInt64 } from "./help"
 
 export function normalizeLanzouAddition(a: any): LanzouAddition {
@@ -16,6 +16,21 @@ export function normalizeLanzouAddition(a: any): LanzouAddition {
   norm.account = norm.account || ""
   norm.password = norm.password || ""
   norm.cookie = (norm.cookie || "").trim()
+
+  // 分享链接自动识别：用户经常把整条链接粘到「根文件夹 ID」里
+  // （换个镜像域名就得重新抠一次 ID）。这里统一解析成裸 ID + 提取码，
+  // 并在粘贴的是链接时自动切到 url 模式，省掉手工填 type / share_password。
+  const parsed = parseLanzouShareInput(norm.root_folder_id)
+  if (parsed) {
+    norm.root_folder_id = parsed.shareId
+    if (parsed.fromUrl) {
+      norm.type = "url"
+      if (parsed.password && !norm.share_password) {
+        norm.share_password = parsed.password
+      }
+    }
+  }
+
   norm.root_folder_id = norm.root_folder_id || (norm.type === "url" ? "" : "-1")
   norm.share_password = norm.share_password || ""
   norm.baseUrl = norm.baseUrl || "https://pc.woozooo.com"

@@ -1138,3 +1138,73 @@ function safeHost(url: string): string {
     return ""
   }
 }
+
+// ---------------------------------------------------------------------------
+// 分享链接解析
+// ---------------------------------------------------------------------------
+
+/** 解析结果：拿到的分享 ID 与（可选的）提取码。 */
+export interface ParsedLanzouShare {
+  /** 分享 ID，如 b00xxxxxxx / iXXXXXX */
+  shareId: string
+  /** 从链接里带出来的提取码（?pwd=），没有则 undefined */
+  password?: string
+  /** 输入是不是一个完整链接（用于判断是否该切到 url 模式） */
+  fromUrl: boolean
+}
+
+/**
+ * 从「用户直接粘贴的内容」里识别分享 ID。
+ *
+ * 背景：蓝奏云的分享 ID 与提取码藏在各种形态的链接里 ——
+ *   https://pan.lanzoui.com/b00xxxxx
+ *   https://wwx.lanzoux.com/iAbCdEf?pwd=1234
+ *   https://lanzou.com/b00xxxxx
+ *   b00xxxxx                      （只有 ID）
+ * 而配置项 `root_folder_id` 只接受裸 ID，用户必须自己从 URL 里抠出来，
+ * 换个域名（lanzoui/lanzoux/lanzouy/…）就得重来一次。这里统一解析，
+ * 让「粘贴什么都能用」。
+ *
+ * 只做识别，不做校验：ID 是否真实存在由后续 API 请求决定。
+ */
+export function parseLanzouShareInput(raw: unknown): ParsedLanzouShare | null {
+  const s = String(raw ?? "").trim()
+  if (!s) return null
+
+  // 形态一：裸 ID
+  if (/^[bi][0-9a-zA-Z]{3,}$/.test(s)) {
+    return { shareId: s, fromUrl: false }
+  }
+
+  // 形态二：链接。允许用户省略协议头。
+  let u: URL
+  try {
+    u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`)
+  } catch {
+    return null
+  }
+
+  // 必须是蓝奏云系域名，避免把无关链接误判成分享
+  if (!/(^|\.)(lanzou[a-z]*|woozooo)\.[a-z.]+$/i.test(u.hostname)) {
+    return null
+  }
+
+  const pwd =
+    u.searchParams.get("pwd") ||
+    u.searchParams.get("password") ||
+    u.searchParams.get("pass") ||
+    undefined
+
+  // 从后往前找形如分享 ID 的路径段（后面可能跟文件名）
+  const segs = u.pathname.split("/").filter(Boolean)
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const seg = segs[i]
+    // 去掉 .html 之类的后缀再判断
+    const clean = seg.replace(/\.(html?|php)$/i, "")
+    if (/^[bi][0-9a-zA-Z]{3,}$/.test(clean)) {
+      return { shareId: clean, password: pwd || undefined, fromUrl: true }
+    }
+  }
+
+  return null
+}

@@ -299,3 +299,90 @@ test("fn page pointing outside lanzou domains is rejected (SSRF guard)", async (
     assert.equal(posts.length, 0, `${badHost} 不应发出任何请求`)
   }
 })
+
+// ---------------------------------------------------------------------------
+// 分享链接自动识别
+// ---------------------------------------------------------------------------
+
+import { parseLanzouShareInput } from "./util"
+
+test("解析：裸分享 ID 原样识别，不切 url 模式", () => {
+  assert.deepEqual(parseLanzouShareInput("b00abc123"), {
+    shareId: "b00abc123",
+    fromUrl: false,
+  })
+  assert.deepEqual(parseLanzouShareInput("iAbC123x"), {
+    shareId: "iAbC123x",
+    fromUrl: false,
+  })
+})
+
+test("解析：各镜像域名的完整链接", () => {
+  for (const host of [
+    "pan.lanzoui.com",
+    "wwx.lanzoux.com",
+    "ww1.lanzouy.com",
+    "lanzou.com",
+  ]) {
+    const r = parseLanzouShareInput(`https://${host}/b00xyz789`)
+    assert.ok(r, `${host} 应能解析`)
+    assert.equal(r!.shareId, "b00xyz789")
+    assert.equal(r!.fromUrl, true)
+  }
+})
+
+test("解析：省略协议头也能识别", () => {
+  const r = parseLanzouShareInput("pan.lanzoui.com/b00xyz789")
+  assert.equal(r?.shareId, "b00xyz789")
+})
+
+test("解析：带提取码的链接会一并取出", () => {
+  const r = parseLanzouShareInput("https://pan.lanzoui.com/iAbCdEf?pwd=1234")
+  assert.equal(r?.shareId, "iAbCdEf")
+  assert.equal(r?.password, "1234")
+})
+
+test("解析：链接尾部带文件名/后缀时仍取到 ID", () => {
+  assert.equal(
+    parseLanzouShareInput("https://pan.lanzoui.com/b00xyz789/a.html")?.shareId,
+    "b00xyz789",
+  )
+  assert.equal(
+    parseLanzouShareInput("https://pan.lanzoui.com/b00xyz789.html")?.shareId,
+    "b00xyz789",
+  )
+})
+
+test("解析：非蓝奏云链接与空值一律不识别（避免误判）", () => {
+  for (const bad of [
+    "",
+    "   ",
+    "https://example.com/b00xyz789",
+    "https://pan.baidu.com/s/abc",
+    "-1",
+    "https://pan.lanzoui.com/",
+    null,
+    undefined,
+  ]) {
+    assert.equal(parseLanzouShareInput(bad as any), null, `${String(bad)} 不应被识别`)
+  }
+})
+
+test("规范化：粘链接到 root_folder_id 会自动切 url 模式并带入提取码", async () => {
+  const { normalizeLanzouAddition } = await import("./driver")
+  const a = normalizeLanzouAddition({
+    type: "cookie",
+    cookie: "ylogin=1; phpdisk_info=abc",
+    root_folder_id: "https://pan.lanzoui.com/iAbCdEf?pwd=9z8y",
+  })
+  assert.equal(a.root_folder_id, "iAbCdEf", "应抽出裸 ID")
+  assert.equal(a.type, "url", "粘链接时自动切 url 模式")
+  assert.equal(a.share_password, "9z8y", "提取码应自动带入")
+})
+
+test("规范化：cookie 模式填裸 ID 不受影响（不误切模式）", async () => {
+  const { normalizeLanzouAddition } = await import("./driver")
+  const a = normalizeLanzouAddition({ type: "cookie", root_folder_id: "-1" })
+  assert.equal(a.type, "cookie")
+  assert.equal(a.root_folder_id, "-1")
+})

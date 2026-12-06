@@ -1985,14 +1985,16 @@ const driverConfigs: Record<string, any> = {
         type: "string",
         default: "-1",
         required: false,
-        help: "根文件夹 ID / 分享 ID（个人盘默认 -1，分享链接填分享 ID 如 b00xxxx）",
+        help:
+          "根文件夹 ID。个人盘默认 -1；分享可直接粘贴完整链接（如 https://pan.lanzoui.com/b00xxxxx，带 ?pwd= 时自动带入提取码并切换为 url 模式）",
       },
       {
         name: "share_password",
         type: "string",
         default: "",
         required: false,
-        help: "提取码 / 访问密码（无密码留空）",
+        help:
+          "提取码 / 访问密码。粘分享链接且链接带 ?pwd= 时会自动填入，无密码留空",
       },
       {
         name: "baseUrl",
