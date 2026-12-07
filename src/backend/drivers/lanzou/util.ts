@@ -22,6 +22,12 @@ const LANZOU_SHARE_DOMAINS = [
   "lanzoux.com",
   "lanzouy.com",
   "lanzou.com",
+  // 2026-10 起的新域名族：个人分享域名形如 <用户>.lanzn.com，
+  // DNS 与风控策略都和 lanzou* 不同，故障转移时必须一并尝试。
+  // （TRUSTED_API_HOST_SUFFIXES 早已放行 lanzn.com，但这里漏了，
+  //   导致某个域名被 WAF 拦时无法切到 lanzn 族。）
+  "lanzn.com",
+  "pan.lanzn.com",
 ]
 
 /** 蓝奏云 Cookie 过期提示文案（cookie 有效期约 15 天） */
@@ -91,24 +97,60 @@ export function parseFnPage(pageData: string): {
   fileId: string
   form: Record<string, string>
 } | null {
-  const domainMatch = pageData.match(FN_DOMAIN_RE)
-  if (!domainMatch) return null
   const signMatch = pageData.match(FN_SIGN_RE)
   const ajaxDataMatch = pageData.match(FN_AJAXDATA_RE)
-  if (!signMatch || !ajaxDataMatch) return null
-  return {
-    url: domainMatch[1],
-    fileId: domainMatch[2],
-    form: {
-      action: "downprocess",
-      websignkey: ajaxDataMatch[1],
-      signs: ajaxDataMatch[1],
-      sign: signMatch[1],
-      websign: "2",
-      kd: "1",
-      ves: "1",
-    },
+
+  // ── 形态 A（2026-10）：/fn 内页给出绝对接口地址 ──────────────────────
+  //   var domain1 = 'https://apifile.woozooo.com/ajaxfile.php?file=N'
+  //   var wp_sign = '...'; var ajaxdata = '...';
+  const domainMatch = pageData.match(FN_DOMAIN_RE)
+  if (domainMatch && signMatch && ajaxDataMatch) {
+    return {
+      url: domainMatch[1],
+      fileId: domainMatch[2],
+      form: {
+        action: "downprocess",
+        websignkey: ajaxDataMatch[1],
+        signs: ajaxDataMatch[1],
+        sign: signMatch[1],
+        websign: "2",
+        kd: "1",
+        ves: "1",
+      },
+    }
   }
+
+  // ── 形态 B（2026-12）：内页改成 jQuery $.ajax 指向**相对**接口 ──────────
+  //   $.ajax({ url : '/ajaxfiles.php?file=283564912',
+  //            data : { action:'downprocess', websignkey:ajaxdata,
+  //                     signs:ajaxdata, sign:wp_sign, websign:'', kd:kdns, ves:1 } })
+  //
+  // 与形态 A 的三处差异，缺一不可：
+  //   1. 页面里**没有** var domain1/domain2，接口地址只在 $.ajax 的 url 里；
+  //   2. 接口名是 ajaxfiles.php（多个 s），旧的 ajax(?:file|m)\.php 认不出；
+  //   3. websign 由 '2' 变成空串，必须原样回传页面里的值。
+  // 页面没有 domain 变量时若不处理这一形态，就会落到「未能识别下载页结构」。
+  const relMatch = pageData.match(
+    /url\s*:\s*['"](\/?ajaxfiles?\.php\?file=(\d+)[^'"]*)['"]/i,
+  )
+  if (relMatch && signMatch && ajaxDataMatch) {
+    const websignMatch = pageData.match(/websign\s*:\s*['"]([^'"]*)['"]/i)
+    return {
+      url: relMatch[1],
+      fileId: relMatch[2],
+      form: {
+        action: "downprocess",
+        websignkey: ajaxDataMatch[1],
+        signs: ajaxDataMatch[1],
+        sign: signMatch[1],
+        websign: websignMatch ? websignMatch[1] : "",
+        kd: "1",
+        ves: "1",
+      },
+    }
+  }
+
+  return null
 }
 
 export class LanzouClient {
@@ -494,6 +536,23 @@ export class LanzouClient {
       this.updateCookie(res.headers.get("set-cookie"), host)
 
       if (res.status === 403 || res.status === 405) {
+        // WAF 的 acw_sc__v2 挑战**以 403 状态码**返回挑战页（阿里云 WAF 的行为）。
+        //
+        // 历史缺陷：这里直接抛错，从不读响应体，于是「首次请求必 403、且永远
+        // 解不开挑战」。数据中心出口 IP（Cloudflare Workers、CI、VPS）几乎
+        // 必然命中，用户侧表现为「未能识别下载页结构」或「HTTP 403」。
+        //
+        // 这里先读响应体：确实是挑战页就求解后重试；不是（如风控页
+        // 「访问异常，请联系客服」、真无权限）才按 403 抛出。
+        const challengeBody = await res.text().catch(() => "")
+        if (challengeBody && /arg1\s*=\s*'[0-9A-Za-z]{16,}'/.test(challengeBody)) {
+          try {
+            this.acwMap.set(host, calcAcwScV2(challengeBody))
+            continue
+          } catch {
+            // 求解失败按普通 403 处理，错误信息里仍带状态码
+          }
+        }
         const err: any = new Error(`[Lanzou] ${url} 返回 HTTP ${res.status}`)
         err.status = res.status
         throw err
@@ -886,13 +945,23 @@ export class LanzouClient {
         if (fnPage) {
           // 2026-10 改版结构：/fn? 内页携带 apifile 绝对地址与签名参数，
           // 必须原样 POST 到该地址（签名与 file=N 绑定），不能再拼成分享域相对路径。
+          // 2026-12 形态则给**相对**接口（/ajaxfiles.php?file=N），需要拼回分享域。
+          const isAbsoluteApi = /^https?:\/\//i.test(fnPage.url)
+          const apiUrl = isAbsoluteApi
+            ? fnPage.url
+            : `${shareBaseDomain}${fnPage.url.startsWith("/") ? "" : "/"}${fnPage.url}`
           // 接口地址来自远端页面文本，先做可信域校验（评审 P1：防 SSRF / Cookie 外送）
-          if (!isTrustedLanzouApiUrl(fnPage.url)) {
+          if (!isTrustedLanzouApiUrl(apiUrl)) {
             throw new Error(
-              `${UNTRUSTED_API_URL_MSG}（host: ${safeHost(fnPage.url)}）`,
+              `${UNTRUSTED_API_URL_MSG}（host: ${safeHost(apiUrl)}）`,
             )
           }
-          resp = await this.postShareAjax(fnPage.url, fnPage.form)
+          // 相对接口是同源 AJAX，必须带内页 Referer 才不被 WAF 拒
+          resp = await this.postShareAjax(
+            apiUrl,
+            fnPage.form,
+            isAbsoluteApi ? undefined : iframeFullUrl,
+          )
         } else {
           // 兜底：页面变体（无引号 / 无前导斜杠），沿用原有宽松提取。
           // 注意：不放行裸 `file=(\d+)` / `file: 123` 这类猜测 —— 它们会在 apifile
@@ -1185,7 +1254,7 @@ export function parseLanzouShareInput(raw: unknown): ParsedLanzouShare | null {
   }
 
   // 必须是蓝奏云系域名，避免把无关链接误判成分享
-  if (!/(^|\.)(lanzou[a-z]*|woozooo)\.[a-z.]+$/i.test(u.hostname)) {
+  if (!/(^|\.)(lanzou[a-z]*|lanzn|woozooo)\.[a-z.]+$/i.test(u.hostname)) {
     return null
   }
 

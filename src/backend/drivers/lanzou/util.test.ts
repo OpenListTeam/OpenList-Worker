@@ -386,3 +386,64 @@ test("规范化：cookie 模式填裸 ID 不受影响（不误切模式）", asy
   assert.equal(a.type, "cookie")
   assert.equal(a.root_folder_id, "-1")
 })
+
+// ---------------------------------------------------------------------------
+// /fn 内页结构解析（2026-10 绝对地址 / 2026-12 相对 ajaxfiles.php）
+// ---------------------------------------------------------------------------
+
+test("parseFnPage: 2026-10 形态（var domain1 绝对地址）", async () => {
+  const { parseFnPage } = await import("./util")
+  const page = `
+    var domain1 = 'https://apifile.woozooo.com/ajaxfile.php?file=123456';
+    var wp_sign = 'SIG';
+    var ajaxdata = 'DATA';
+  `
+  const r = parseFnPage(page)
+  assert.ok(r)
+  assert.equal(r!.url, "https://apifile.woozooo.com/ajaxfile.php?file=123456")
+  assert.equal(r!.fileId, "123456")
+  assert.equal(r!.form.sign, "SIG")
+  assert.equal(r!.form.websignkey, "DATA")
+  assert.equal(r!.form.websign, "2")
+})
+
+test("parseFnPage: 2026-12 形态（无 domain 变量，相对 ajaxfiles.php）", async () => {
+  const { parseFnPage } = await import("./util")
+  // 取自真实 /fn 内页：接口在 $.ajax 的 url 里，websign 为空串
+  const page = `
+    var wp_sign = 'UjRSbA4_aDj8IAQA_aV2dUaFI6ATwFaQcwUGFVZwVgVWUGNFAhWXBVPFQzBWRRPFFmB2sOPV4wBDYKNAM1';
+    var ajaxdata = 'Pweb';
+    $.ajax({
+      type : 'post',
+      url : '/ajaxfiles.php?file=283564912',
+      data : { 'action':'downprocess','websignkey':ajaxdata,'signs':ajaxdata,'sign':wp_sign,'websign':'','kd':kdns,'ves':1 },
+      dataType : 'json'
+    });
+  `
+  const r = parseFnPage(page)
+  assert.ok(r, "2026-12 形态必须能解析，否则会误报「未能识别下载页结构」")
+  assert.equal(r!.url, "/ajaxfiles.php?file=283564912")
+  assert.equal(r!.fileId, "283564912")
+  assert.equal(r!.form.sign, "UjRSbA4_aDj8IAQA_aV2dUaFI6ATwFaQcwUGFVZwVgVWUGNFAhWXBVPFQzBWRRPFFmB2sOPV4wBDYKNAM1")
+  assert.equal(r!.form.websignkey, "Pweb")
+  assert.equal(r!.form.websign, "", "websign 必须回传页面里的空串，而不是旧版硬编码的 '2'")
+  assert.equal(r!.form.action, "downprocess")
+})
+
+test("parseFnPage: 接口名 ajaxfiles.php 与 ajaxfile.php 都要认", async () => {
+  const { parseFnPage } = await import("./util")
+  for (const api of ["/ajaxfiles.php?file=9", "/ajaxfile.php?file=9"]) {
+    const r = parseFnPage(
+      `var wp_sign='S';var ajaxdata='D';$.ajax({url:'${api}'});`,
+    )
+    assert.ok(r, `${api} 应被识别`)
+    assert.equal(r!.fileId, "9")
+  }
+})
+
+test("parseFnPage: 缺少签名变量时返回 null（不猜测）", async () => {
+  const { parseFnPage } = await import("./util")
+  assert.equal(parseFnPage("$.ajax({url:'/ajaxfiles.php?file=1'});"), null)
+  assert.equal(parseFnPage("var wp_sign='S';"), null)
+  assert.equal(parseFnPage(""), null)
+})
