@@ -57,7 +57,15 @@ test("脱敏：搜索结果不再携带 raw_url_headers / raw_url_error", () => 
 test("脱敏：前端依赖的字段原样保留", () => {
   const out: any = stripInternalSearchFields({ content: [item()], total: 1 })
   const first = out.content[0]
-  for (const k of ["name", "size", "is_dir", "modified", "sign", "type", "raw_url"]) {
+  for (const k of [
+    "name",
+    "size",
+    "is_dir",
+    "modified",
+    "sign",
+    "type",
+    "raw_url",
+  ]) {
     assert.ok(k in first, `${k} 不应被误删`)
   }
   assert.equal(first.raw_url, "https://upstream/signed")

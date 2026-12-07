@@ -28,7 +28,9 @@ function makeCtx(headers: Record<string, string> = {}) {
 }
 
 /** 内存 Cache API 桩：只实现 match / put。 */
-function installMockCache(opts: { failPut?: boolean; failMatch?: boolean } = {}) {
+function installMockCache(
+  opts: { failPut?: boolean; failMatch?: boolean } = {},
+) {
   const store = new Map<string, Response>()
   const mock = {
     async match(key: string) {
@@ -112,7 +114,11 @@ test("计数：不同 IP 互不影响", async () => {
 
     assert.equal((await checkRateLimit(a, rule)).ok, true)
     assert.equal((await checkRateLimit(a, rule)).ok, false)
-    assert.equal((await checkRateLimit(b, rule)).ok, true, "另一个 IP 应独立计数")
+    assert.equal(
+      (await checkRateLimit(b, rule)).ok,
+      true,
+      "另一个 IP 应独立计数",
+    )
   } finally {
     cleanup()
   }

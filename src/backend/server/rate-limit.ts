@@ -72,7 +72,8 @@ export const DEFAULT_RATE_LIMIT_RULES: RateLimitRule[] = [
     // Worker 请求配额。阈值取 600/分钟（10/秒）：视频播放的 Range 请求、
     // 批量下载都在其内，纯脚本刷则必然撞上。
     name: "raw-download",
-    match: (p) => p.startsWith("/p/") || p.startsWith("/d/") || p.startsWith("/sd/"),
+    match: (p) =>
+      p.startsWith("/p/") || p.startsWith("/d/") || p.startsWith("/sd/"),
     limit: 600,
     windowSec: 60,
   },
