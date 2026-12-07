@@ -31,6 +31,23 @@ const LANZOU_SHARE_DOMAINS = [
 ]
 
 /** 蓝奏云 Cookie 过期提示文案（cookie 有效期约 15 天） */
+/**
+ * 判断 host 是否是**分享页**域名（lanzou* / lanzn 族）。
+ *
+ * 只用于「从页面里挑分享域名」这一件事：页面里同时存在下载接口域
+ * （apifile*.woozooo.com）、静态资源域（images.* / statics.*），它们都
+ * 带 http(s) 地址，但拼上分享 ID 只会得到 403。woozooo.com 是接口/静态域，
+ * 明确排除。
+ */
+export function isLanzouShareHost(hostname: string): boolean {
+  const h = String(hostname || "").toLowerCase()
+  if (!h) return false
+  if (/(^|\.)woozooo\.com$/.test(h)) return false
+  // 只允许「分享域 + 单个 TLD」：`[a-z.]+$` 会把 lanzou.com.evil.tld
+  // 这类近似域也放过，正好是钓鱼/SSRF 想利用的形态。
+  return /(^|\.)(lanzou[a-z]*|lanzn)\.[a-z]{2,}$/.test(h)
+}
+
 const COOKIE_EXPIRED_MSG = "[Lanzou] Cookie 已过期或失效，请在管理后台重新填写 Cookie（有效期约 15 天）"
 
 /** 旧版分享下载页结构：相对路径 '/ajaxm.php?file=N'（带引号） */
@@ -299,6 +316,16 @@ export class LanzouClient {
     for (const raw of candidates) {
       try {
         const u = new URL(raw)
+        // 只接受**分享页**域名。
+        //
+        // 历史缺陷：`url = https://apifile2.woozooo.com/ajaxfile.php?file=N`
+        // 是下载接口地址，但 `(?:dom|url)` 正则同样命中它，于是把接口域当成
+        // 分享域返回。后续把分享 ID 拼上去请求
+        // `https://apifile2.woozooo.com/<shareId>`，必然 403
+        // （用户侧表现为「获取下载直链失败 … 返回 HTTP 403」）。
+        // 下载接口（apifile*.woozooo.com）、静态资源（images.* / statics.*）
+        // 都不是分享页，必须排除。
+        if (!isLanzouShareHost(u.hostname)) continue
         return `${u.protocol}//${u.host}`
       } catch {
         // 继续下一个候选
@@ -884,8 +911,19 @@ export class LanzouClient {
       const fileId = fileIdMatch ? fileIdMatch[1] : ""
       if (!fileId) throw new Error("[Lanzou] 未找到文件 ID")
 
+      // 接口地址优先取页面里给出的绝对地址（如
+      // url : 'https://apifile2.woozooo.com/ajaxfile.php?file=201557851'）。
+      // 旧代码无条件拼 `${shareBaseDomain}/ajaxfile.php`，当接口位于
+      // apifile*.woozooo.com 时必然打错域；只有页面没给绝对地址时才回退到分享域。
+      const absApiMatch = pageData.match(
+        /url\s*:\s*['"](https?:\/\/[^'"]*?\/ajaxfiles?\.php\?file=\d+[^'"]*)['"]/i,
+      )
+      const absApiUrl =
+        absApiMatch && isTrustedLanzouApiUrl(absApiMatch[1])
+          ? absApiMatch[1]
+          : ""
       const resStr = await this.request(
-        `${shareBaseDomain}/ajaxfile.php?file=${fileId}`,
+        absApiUrl || `${shareBaseDomain}/ajaxfile.php?file=${fileId}`,
         "POST",
         param,
         sharePageUrl,

@@ -447,3 +447,38 @@ test("parseFnPage: 缺少签名变量时返回 null（不猜测）", async () =>
   assert.equal(parseFnPage("var wp_sign='S';"), null)
   assert.equal(parseFnPage(""), null)
 })
+
+// ---------------------------------------------------------------------------
+// 分享域判定：接口域 / 静态域不能被当成分享页域
+// ---------------------------------------------------------------------------
+
+test("isLanzouShareHost: 只认 lanzou* / lanzn 分享域", async () => {
+  const { isLanzouShareHost } = await import("./util")
+  // 分享域
+  for (const h of [
+    "pan.lanzoui.com",
+    "wwx.lanzoux.com",
+    "lanzou.com",
+    "bajjdy.lanzn.com", // 2026-10 个人分享子域
+    "pan.lanzn.com",
+  ]) {
+    assert.equal(isLanzouShareHost(h), true, `${h} 是分享域`)
+  }
+  // 非分享域：下载接口 / 静态资源 / 无关站点
+  for (const h of [
+    "apifile2.woozooo.com", // ← 历史缺陷：曾被误判为分享域，导致拼出 /<shareId> 后 403
+    "apifile.woozooo.com",
+    "statics.woozooo.com",
+    "images.bakstotre.com",
+    "example.com",
+    "",
+  ]) {
+    assert.equal(isLanzouShareHost(h), false, `${h} 不是分享域`)
+  }
+})
+
+test("isLanzouShareHost: 近似域不误判", async () => {
+  const { isLanzouShareHost } = await import("./util")
+  assert.equal(isLanzouShareHost("evillanzou.com"), false)
+  assert.equal(isLanzouShareHost("lanzou.com.evil.tld"), false)
+})
