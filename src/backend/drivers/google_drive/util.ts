@@ -369,6 +369,7 @@ export class GoogleDriveClient {
     filename: string,
     size: number,
     mimeType: string,
+    origin?: string,
   ): Promise<string> {
     const params = new URLSearchParams({
       uploadType: "resumable",
@@ -382,6 +383,7 @@ export class GoogleDriveClient {
         headers: {
           Authorization: `Bearer ${this.accessToken}`,
           "Content-Type": "application/json",
+          ...(origin ? { Origin: origin } : {}),
           "X-Upload-Content-Type": mimeType,
           "X-Upload-Content-Length": String(size),
         },

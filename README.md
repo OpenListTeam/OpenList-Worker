@@ -71,6 +71,8 @@ OpenList-Worker 是官方 [OpenListTeam/OpenList](https://github.com/OpenListTea
 
 ### 核心能力
 
+- **Google Drive 断点直传**：在启用 D1 和分片上传的 Worker 上，登录用户通过网页分片模式上传超过分片大小的文件时，浏览器会用一次 PUT 将剩余内容直传至 Google。短暂中断后会查询 Drive 已接收的字节数并重试。刷新页面后，在会话有效期内用原账号向原目录重新选择同一个未修改的文件即可续传。若浏览器无法直连 Google，自动回退到 Worker 分片。请勿分享含有 `upload_id` 的 Google 上传地址。自备前端需应用 `scripts/frontend-upload.patch`，默认构建会自动处理。
+
 - **文件管理**：统一目录树浏览，图片 / 视频 / 音频 / 文档 / 代码 / 压缩包在线预览；跨存储上传、批量下载、流式传输与直链跳转；带有效期、密码与权限控制的分享链接。
 - **检索与任务**：已索引存储的全文搜索，后台任务队列支持批量与异步处理。
 - **外部接口**：WebDAV、S3 兼容协议，以及可被 AI 助手集成的 MCP 端点。

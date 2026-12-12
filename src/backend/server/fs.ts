@@ -26,6 +26,7 @@ import {
   isAdmin,
   isWithinUserRoot,
   PermissionBit,
+  isGuest,
 } from "../pkg/permission"
 import {
   getNearestMeta,
@@ -54,6 +55,8 @@ import { r2CanSignDirectUpload } from "../drivers/r2/driver"
 import { GoogleDrive } from "../drivers/google_drive/driver"
 import { d1Driver } from "../internal/model/store/driver/d1"
 import {
+  directDriveUrl,
+  syncDriveProgress,
   getGoogleDriveUpload,
   GOOGLE_UPLOAD_PREFIX,
   googleDriveChunkSize,
@@ -1532,6 +1535,7 @@ fsRouter.post("/multipart/init", async (c) => {
           : ""
       const mimeType =
         c.req.header("Content-Type") || "application/octet-stream"
+      const direct = c.req.query("direct") === "1" && !isGuest(user)
       const data = await openGoogleDriveUpload(
         c.env,
         {
@@ -1549,8 +1553,16 @@ fsRouter.post("/multipart/init", async (c) => {
           identity,
         },
         () =>
-          driver.startResumableUpload(resolved.physical!, name, size, mimeType),
+          driver.startResumableUpload(
+            resolved.physical!, name, size, mimeType,
+            direct ? c.req.header("Origin") : undefined,
+          ),
       )
+      if (direct) {
+        c.header("Cache-Control", "private, no-store")
+        const drive_url = await directDriveUrl(c.env, data.upload_id, user.id ?? 0)
+        return c.json({ code: 200, message: "success", data: { ...data, drive_url } })
+      }
       return c.json({ code: 200, message: "success", data })
     }
     if (hasD1 || typeof (driver as any).createUploadSession !== "function") {
@@ -1711,6 +1723,13 @@ fsRouter.post("/multipart/complete", async (c) => {
   if (uploadId.startsWith(GOOGLE_UPLOAD_PREFIX)) {
     const upload = await readGoogleDriveSession(c, uploadId, user)
     if (!upload) return c.json(googleDriveUploadExpired)
+    if (c.req.query("direct") === "1" && !isGuest(user)) {
+      try {
+        return c.json(await syncDriveProgress(c.env, upload))
+      } catch {
+        return c.json({ code: 503, message: "Cannot verify Drive progress", data: null })
+      }
+    }
     const data = googleDriveSnapshot(upload)
     if (data.state !== "completed")
       return c.json({

@@ -50,6 +50,7 @@ export function googleDriveSnapshot(s: GoogleDriveUpload): MultipartSnapshot {
     size: s.size,
     chunk_size: s.chunk_size,
     total_chunks: total,
+    max_concurrency: 1,
     received: frontier ? [[0, frontier - 1]] : [],
     received_bytes: completed ? s.size : frontier * s.chunk_size,
     frontier,
@@ -304,5 +305,53 @@ export async function putGoogleDriveChunk(
         env,
       )
     }
+  }
+}
+
+// Only expose the single-file capability on an explicit, authorized init.
+export async function directDriveUrl(env: unknown, id: string, owner: number) {
+  const session = await getGoogleDriveUpload(env, id, owner)
+  if (!session?.url || session.uploaded === session.size) return
+  const url = new URL(await unsealStoredSecret(session.url, env))
+  if (
+    url.origin === "https://www.googleapis.com" &&
+    url.pathname === "/upload/drive/v3/files" &&
+    url.searchParams.get("upload_id") &&
+    !url.username &&
+    !url.password
+  )
+    return url.href
+}
+
+// Browser CORS may hide Range or even the final response. Only Drive's
+// status query can advance the persisted offset after a direct PUT.
+export async function syncDriveProgress(env: unknown, s: GoogleDriveUpload) {
+  const { id, owner, size } = s
+  if (s.uploaded < size) {
+    const url = await unsealStoredSecret(s.url, env)
+    const status = await sendToGoogle(url, s.mime_type, `bytes */${size}`)
+    if (status.status === 404 || status.status === 410) {
+      await d1Driver.execute!(
+        "DELETE FROM google_drive_uploads WHERE id = ? AND owner = ? AND uploaded < size AND locked_until <= ?",
+        [id, owner, Date.now()],
+        env,
+      )
+      return googleDriveUploadExpired
+    }
+    const offset = googleProgress(status, size)
+    const [updated] = await d1Driver.query!(
+      `UPDATE google_drive_uploads SET uploaded = MAX(uploaded, ?),
+       url = CASE WHEN size = ? THEN '' ELSE url END
+       WHERE id = ? AND owner = ? AND locked_until <= ? RETURNING *`,
+      [offset, offset, id, owner, Date.now()],
+      env,
+    )
+    if (!updated) throw new Error("Drive session busy")
+    s = updated
+  }
+  return {
+    code: 200,
+    message: "success",
+    data: { ...googleDriveSnapshot(s), drive_offset: s.uploaded },
   }
 }
