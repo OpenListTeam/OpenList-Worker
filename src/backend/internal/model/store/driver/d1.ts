@@ -47,7 +47,29 @@ const d1Inited = new WeakMap<object, boolean>()
 async function ensureSchema(db: any, env?: any): Promise<void> {
   if (d1Inited.get(db)) return
   // KV 表（map/key 格式）+ 列式表（sql 格式）一并创建
-  for (const ddl of [...KV_SCHEMA_SQLITE, ...buildDdl("sqlite", env)]) {
+  for (const ddl of [
+    ...KV_SCHEMA_SQLITE,
+    ...buildDdl("sqlite", env),
+    `CREATE TABLE IF NOT EXISTS google_drive_uploads (
+      id TEXT PRIMARY KEY,
+      resume_key TEXT NOT NULL,
+      owner INTEGER NOT NULL,
+      path TEXT NOT NULL,
+      target TEXT NOT NULL,
+      storage_revision TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      chunk_size INTEGER NOT NULL,
+      mime_type TEXT NOT NULL,
+      url TEXT NOT NULL,
+      uploaded INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS google_drive_uploads_receiving_key
+     ON google_drive_uploads (resume_key) WHERE uploaded < size`,
+    `CREATE INDEX IF NOT EXISTS google_drive_uploads_expiry
+     ON google_drive_uploads (expires_at)`,
+  ]) {
     await db.prepare(ddl).run()
   }
   d1Inited.set(db, true)

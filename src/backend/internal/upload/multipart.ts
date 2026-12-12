@@ -59,6 +59,7 @@ export interface MultipartSnapshot {
   size: number
   chunk_size: number
   total_chunks: number
+  max_concurrency?: number
   received: [number, number][]
   received_bytes: number
   frontier: number

@@ -8,10 +8,10 @@
  *   1. FRONTEND_DIST 环境变量：已构建好的 dist 目录路径（最快，CI 缓存场景）
  *   2. FRONTEND_REPO 环境变量：本地官方前端仓库路径（自动 install + build）
  *   3. 同级目录 ../OpenList-Frontend（monorepo 布局，自动探测，自动 install + build）
- *   4. 默认：下载 npm 上【已发布】且兼容 Worker 初始化协议的 dist（版本取
+ *   4. 默认：下载 npm 上兼容 Worker 初始化及分片协议的已发布 dist（版本取
  *      registry 的 latest，可用 FRONTEND_VERSION 固定）
- *   5. 发布版尚未包含 Worker 初始化协议，或 FRONTEND_BUILD_FROM_SOURCE=1：
- *      从 Git 克隆前端 main 分支并现构建
+ *   5. 发布版尚未兼容 Worker 初始化或分片协议，或 FRONTEND_BUILD_FROM_SOURCE=1：
+ *      从 Git 克隆前端并应用 Worker 的补丁后构建
  *
  * 为什么默认取「已发布 dist」而不是「克隆 main 现构建」：
  *   前端产物是内容哈希文件名（/assets/index-XXXX.js），而 CDN（jsdelivr /
@@ -25,7 +25,7 @@
  *
  * 已发布包可能落后于 Worker 后端。只有同时包含 /public/init_status 与 /@init
  * 的产物才可使用；否则全新部署会只请求会被 503 拦截的 /public/settings，既不
- * 显示初始化向导也无法创建管理员。遇到这种版本会自动改为构建前端 main。
+ * 显示初始化向导也无法创建管理员。缺少任一协议时使用已验证的源码版本并应用补丁。
  *
  * 用法：
  *   FRONTEND_DIST=/path/to/dist node scripts/fetch-frontend.mjs
@@ -35,7 +35,7 @@
  *   node scripts/fetch-frontend.mjs
  */
 
-import { execSync } from "node:child_process"
+import { execFileSync, execSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -49,7 +49,8 @@ const DEST = path.join(ROOT, "dist")
 const OFFICIAL_REPO_URL =
   process.env.FRONTEND_GIT_URL ||
   "https://github.com/OpenListTeam/OpenList-Frontend.git"
-const OFFICIAL_REPO_REF = process.env.FRONTEND_GIT_REF || "main"
+const OFFICIAL_REPO_REF = process.env.FRONTEND_GIT_REF || "v4.2.10"
+const FRONTEND_PATCH = path.join(__dirname, "frontend-upload.patch")
 
 // 已发布 dist 的来源（默认路径）。ASSET_URLS 指向的 CDN 提供的正是这份 npm
 // 包内容，取它才能保证内容哈希与 CDN 同源（见文件头说明）。
@@ -126,13 +127,38 @@ function supportsWorkerSetup(src) {
   return hasStatus && hasRoute
 }
 
-function replaceDist(src) {
+function supportsWorkerUploads(src) {
+  const assets = path.join(src, "assets")
+  if (!fs.existsSync(assets)) return false
+  const uploadBundles = fs
+    .readdirSync(assets, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
+    .map((entry) => fs.readFileSync(path.join(assets, entry.name), "utf-8"))
+    .filter((code) => code.includes("/fs/multipart/chunk"))
+  return (
+    uploadBundles.length > 0 &&
+    uploadBundles.every((code) => code.includes("max_concurrency") && code.includes("drive_url"))
+  )
+}
+
+function replaceDist(src, { patched = false } = {}) {
   console.log(`  Copying frontend dist: ${src} -> ${DEST}`)
   fs.rmSync(DEST, { recursive: true, force: true })
   fs.cpSync(src, DEST, { recursive: true })
   copyManifestToRoot()
   stampFrontendVersion(src)
   patchManifestCredentials()
+  if (patched) {
+    const index = path.join(DEST, "index.html")
+    const html = fs.readFileSync(index, "utf-8")
+    fs.writeFileSync(
+      index,
+      html.replace(
+        "</head>",
+        '<meta name="openlist-worker-frontend-patch"></head>',
+      ),
+    )
+  }
   console.log(`✓ Frontend dist ready (${DEST})`)
 }
 
@@ -274,7 +300,7 @@ function fetchI18n(repo) {
 }
 
 /** 在本地前端仓库中 install + build，并取 dist 产物 */
-function buildLocalRepo(repo) {
+function buildLocalRepo(repo, { patched = false } = {}) {
   const abs = path.resolve(repo)
   if (!fs.existsSync(path.join(abs, "package.json"))) {
     throw new Error(`Directory is not a frontend repo: ${abs}`)
@@ -304,7 +330,13 @@ function buildLocalRepo(repo) {
     cwd: abs,
     env: { ...process.env, VITE_API_URL: "/" },
   })
-  replaceDist(path.join(abs, "dist"))
+  const dist = path.join(abs, "dist")
+  if (patched && !supportsWorkerUploads(dist)) {
+    throw new Error(
+      "Patched frontend bundles are missing Worker direct upload support",
+    )
+  }
+  replaceDist(dist, { patched })
 }
 
 /**
@@ -355,6 +387,12 @@ async function fetchPublishedDist() {
       )
       return false
     }
+    if (!supportsWorkerUploads(src)) {
+      console.warn(
+        `  Published frontend ${version} lacks Worker direct upload support; building patched ${OFFICIAL_REPO_REF}`,
+      )
+      return false
+    }
     replaceDist(src)
     return true
   } finally {
@@ -396,19 +434,33 @@ async function main() {
     if (await fetchPublishedDist()) return
   }
 
-  // 5. 从 Git 克隆 main 并构建（显式要求源码构建，或发布版尚未兼容 Worker）
+  // 5. 从 Git 克隆并构建（显式要求源码构建，或发布版尚未兼容 Worker）
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openlist-frontend-"))
   console.log(
     `  Cloning official frontend: ${OFFICIAL_REPO_URL}#${OFFICIAL_REPO_REF}`,
   )
   try {
-    run(
-      // -c core.autocrlf=false：禁用克隆端的换行符转换。Windows 上 autocrlf
-      // 会把前端源码（含 index.html）检出为 CRLF，改变 vite 构建出的
-      // dist/index.html 内容，进而导致产物哈希跨平台不一致。
-      `git -c core.autocrlf=false clone --depth 1 --branch ${OFFICIAL_REPO_REF} ${OFFICIAL_REPO_URL} ${tmp}`,
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "core.autocrlf=false",
+        "clone",
+        "--depth",
+        "1",
+        "--branch",
+        OFFICIAL_REPO_REF,
+        "--",
+        OFFICIAL_REPO_URL,
+        tmp,
+      ],
+      { stdio: "inherit" },
     )
-    buildLocalRepo(tmp)
+    execFileSync("git", ["apply", FRONTEND_PATCH], {
+      cwd: tmp,
+      stdio: "inherit",
+    })
+    buildLocalRepo(tmp, { patched: true })
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

@@ -17,6 +17,11 @@ const fetchSettings = async () => {
   return (await res.json()) as any
 }
 
+test("multipart uploads remain disabled without D1 when the stored setting is enabled", async () => {
+  await seed([{ key: "multipart_enabled", value: "true" }])
+  assert.equal((await fetchSettings()).data.multipart_enabled, "false")
+})
+
 test("Security(C-1): /api/public/settings must never echo credential-shaped keys", async () => {
   await seed([
     { key: "token", value: "SUPER_SECRET_ADMIN_TOKEN" },

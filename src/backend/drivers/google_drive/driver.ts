@@ -148,4 +148,15 @@ export class GoogleDrive implements StorageDriver {
       await this.client.resolveParentAndName(physicalPath)
     await this.client.putFile(parentId, name, content)
   }
+
+  async startResumableUpload(
+    physicalDir: string,
+    name: string,
+    size: number,
+    mimeType: string,
+    origin?: string,
+  ): Promise<string> {
+    const parentId = await this.client.resolveFileId(physicalDir)
+    return this.client.startResumableUpload(parentId, name, size, mimeType, origin)
+  }
 }

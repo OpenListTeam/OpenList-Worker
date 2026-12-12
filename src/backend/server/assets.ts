@@ -295,6 +295,11 @@ export async function getIndexHtmlWithCdn(
     return html
   }
 
+  // A registry CDN may still serve the upstream frontend without the upload fix.
+  if (localHtml.includes('name="openlist-worker-frontend-patch"')) {
+    return ensureManifestCredentials(localHtml)
+  }
+
   // B. CDN 的 index.html
   try {
     const res = await fetch(`${cdn}/index.html`, {

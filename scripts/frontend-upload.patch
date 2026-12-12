@@ -1,0 +1,162 @@
+diff --git a/src/pages/home/uploads/multipart.ts b/src/pages/home/uploads/multipart.ts
+index d7a8ada..316a855 100644
+--- a/src/pages/home/uploads/multipart.ts
++++ b/src/pages/home/uploads/multipart.ts
+@@ -20,6 +20,9 @@ interface MultipartSnapshot {
+   size: number
+   chunk_size: number
+   total_chunks: number
++  max_concurrency?: number
++  drive_url?: string
++  drive_offset?: number
+   received: [number, number][]
+   received_bytes: number
+   frontier: number
+@@ -122,7 +125,7 @@ export const MultipartUpload: Upload = async (
+   let initResp: InitResp | undefined
+   for (let i = 0; ; i++) {
+     initResp = await mpRequest<InitResp>(
+-      r.post("/fs/multipart/init", undefined, { headers: initHeaders }),
++      r.post("/fs/multipart/init?direct=1", undefined, { headers: initHeaders }),
+     )
+     if (initResp) break
+     if (i >= 2) throw new Error("multipart init failed: network error")
+@@ -148,6 +151,8 @@ export const MultipartUpload: Upload = async (
+   const uploadId = session.upload_id
+   const chunkSize = session.chunk_size
+   const total = session.total_chunks
++  const concurrency = session.max_concurrency === 1 ? 1 : INFLIGHT
++  const sequential = concurrency === 1
+   const chunkLen = (idx: number) =>
+     idx === total - 1 ? file.size - idx * chunkSize : chunkSize
+
+@@ -156,6 +161,67 @@ export const MultipartUpload: Upload = async (
+     setUpload("progress", 100)
+     return
+   }
++  if (session.drive_url) {
++    // Never use the OpenList HTTP client here: it carries our auth headers.
++    const url = session.drive_url
++    const sync = async () => {
++      for (let i = 0; i < 4; i++) {
++        if (i) await sleep(1000 * 2 ** (i - 1))
++        const resp = await mpRequest<SnapResp>(
++          r.post("/fs/multipart/complete?direct=1", undefined, {
++            headers: { "X-Upload-Id": uploadId },
++          }),
++        )
++        if (resp?.code === 410) throw new Error(resp.message)
++        if (resp?.code === 200 && resp.data?.drive_offset !== undefined) {
++          Object.assign(session, resp.data)
++          return resp.data.drive_offset
++        }
++      }
++      throw new Error("Cannot verify Google Drive upload progress")
++    }
++
++    let offset = session.resumed ? await sync() : 0
++    for (let attempt = 0; offset < file.size && attempt < 3; attempt++) {
++      let lastTime = Date.now()
++      let lastBytes = 0
++      const start = offset
++      const status = await new Promise<number>((resolve) => {
++        const xhr = new XMLHttpRequest()
++        xhr.open("PUT", url)
++        xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream")
++        xhr.setRequestHeader("Content-Range", `bytes ${start}-${file.size - 1}/${file.size}`)
++        // An idle timeout, not a deadline for the whole file.
++        const abort = () => xhr.abort()
++        let timer = setTimeout(abort, 120000)
++        xhr.upload.onprogress = ({ loaded }) => {
++          clearTimeout(timer)
++          timer = setTimeout(abort, 120000)
++          setUpload("progress", Math.min(99, Math.floor(((start + loaded) * 100) / file.size)))
++          const now = Date.now()
++          if (now - lastTime >= 1000) {
++            setUpload("speed", ((loaded - lastBytes) * 1000) / (now - lastTime))
++            lastTime = now
++            lastBytes = loaded
++          }
++        }
++        xhr.onloadend = () => {
++          clearTimeout(timer)
++          resolve(xhr.status)
++        }
++        xhr.send(file.slice(start))
++      })
++      setUpload("speed", 0)
++      offset = await sync()
++      // No progress (e.g. CORS blocked) — use the existing Worker path.
++      if (offset === start && status === 0) break
++      if (offset < file.size) await sleep(1000 * 2 ** attempt)
++    }
++    if (offset === file.size) {
++      setUpload("progress", 100)
++      return
++    }
++  }
+   const have = new Set<number>()
+   for (const [lo, hi] of session.received ?? []) {
+     for (let i = lo; i <= hi; i++) have.add(i)
+@@ -176,7 +242,8 @@ export const MultipartUpload: Upload = async (
+   const report = () => {
+     let inflight = 0
+     for (const v of Object.values(inflightLoaded)) inflight += v
+-    peakDone = Math.max(peakDone, Math.min(ackedBytes + inflight, file.size))
++    const done = sequential ? ackedBytes : ackedBytes + inflight
++    peakDone = Math.max(peakDone, Math.min(done, file.size))
+     setUpload("progress", ((peakDone / file.size) * 100) | 0)
+     const now = Date.now()
+     if (now - lastTime >= 1000) {
+@@ -211,7 +278,9 @@ export const MultipartUpload: Upload = async (
+       )
+       delete inflightLoaded[idx]
+       if (resp && resp.code === 200) {
+-        ackedBytes += chunkLen(idx)
++        ackedBytes = sequential
++          ? Math.max(ackedBytes, resp.data.received_bytes)
++          : ackedBytes + chunkLen(idx)
+         if (resp.data?.state === "completed") {
+           completedEarly = true
+         }
+@@ -221,7 +290,7 @@ export const MultipartUpload: Upload = async (
+       if (resp && resp.code !== 429 && resp.code !== 409) {
+         throw new Error(resp.message)
+       }
+-      if (!resp) {
++      if (!resp || (sequential && resp.code === 409)) {
+         // a rapid upload may have completed the session while this chunk was
+         // mid-flight; the early server response surfaces as a network error —
+         // ask the session before assuming the network actually failed
+@@ -230,11 +299,21 @@ export const MultipartUpload: Upload = async (
+         )
+         if (
+           (st?.code === 200 && st.data.state === "completed") ||
+-          st?.code === 404 // completed sessions are reaped after success
++          (!sequential && st?.code === 404) // Go reaps completed sessions
+         ) {
++          if (sequential && st?.code === 200) {
++            ackedBytes = file.size
++            report()
++          }
+           completedEarly = true
+           return
+         }
++        // The response may have been lost after Google Drive accepted the chunk.
++        if (sequential && st?.code === 200 && st.data.frontier > idx) {
++          ackedBytes = Math.max(ackedBytes, st.data.received_bytes)
++          report()
++          return
++        }
+         if (st?.code === 200 && st.data.state.startsWith("failed")) {
+           throw new Error(st.data.error || `upload failed (${st.data.state})`)
+         }
+@@ -272,7 +351,7 @@ export const MultipartUpload: Upload = async (
+     }
+   }
+   await Promise.all(
+-    Array.from({ length: Math.min(INFLIGHT, missing.length) || 1 }, worker),
++    Array.from({ length: Math.min(concurrency, missing.length) || 1 }, worker),
+   )
+   if (fatal) {
+     throw fatal
