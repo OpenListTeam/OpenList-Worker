@@ -299,3 +299,78 @@ test("fn page pointing outside lanzou domains is rejected (SSRF guard)", async (
     assert.equal(posts.length, 0, `${badHost} 不应发出任何请求`)
   }
 })
+
+test("账号登录：多条 Set-Cookie 必须全部保留（phpdisk_info 不能丢）", async () => {
+  // 回归：undici 会把多条 Set-Cookie 拼成 ", " 连接的单个字符串，且每条之间
+  // 是 "', ' + name='" 的形式；旧解析正则不允许空格，导致整串被当成一条 entry，
+  // 只剩第一条 cookie（acw_tc），phpdisk_info 丢失 → mydisk.php 变未登录 →
+  // 误报「Cookie 已过期或失效」。
+  const cookieSeen: string[] = []
+  globalThis.fetch = (async (input: any, init: any) => {
+    const url = String(typeof input === "string" ? input : (input?.url ?? ""))
+    if (url.includes("mlogin.php")) {
+      const headers = new Headers()
+      headers.append("set-cookie", "acw_tc=1;path=/;HttpOnly;Max-Age=3600")
+      headers.append("set-cookie", "cdn_sec_tc=2;path=/;HttpOnly;Max-Age=3600")
+      headers.append("set-cookie", "PHPSESSID=sess123; path=/; HttpOnly")
+      headers.append(
+        "set-cookie",
+        "phpdisk_info=VmdQYlU3Az8GPANm; expires=Sun, 13-Dec-2026 01:20:19 GMT; path=/",
+      )
+      return new Response(JSON.stringify({ zt: 1, info: "成功登录" }), {
+        status: 200,
+        headers,
+      })
+    }
+    const rawHeaders = init?.headers ?? {}
+    const cookie = rawHeaders.Cookie ?? rawHeaders.cookie ?? ""
+    cookieSeen.push(String(cookie))
+    if (url.includes("mydisk.php")) {
+      return new Response("<script>var uid=5000854;</script>", { status: 200 })
+    }
+    return new Response("<html></html>", { status: 200 })
+  }) as any
+
+  const client = new LanzouClient({
+    type: "account",
+    account: "13955692735",
+    password: "secret",
+    cookie: "",
+    baseUrl: "https://pc.woozooo.com",
+    shareUrl: "https://pan.lanzoui.com",
+  } as any)
+
+  await client.init()
+
+  const cookie = client.getCookie()
+  assert.match(cookie, /phpdisk_info=VmdQYlU3Az8GPANm/, "phpdisk_info 不能丢失")
+  assert.match(cookie, /PHPSESSID=sess123/, "PHPSESSID 不能丢失")
+  assert.match(cookie, /acw_tc=1/, "acw_tc 应保留")
+  assert.ok(
+    cookieSeen.some((c) => c.includes("phpdisk_info=VmdQYlU3Az8GPANm")),
+    "mydisk.php 请求必须带上 phpdisk_info",
+  )
+})
+
+test("2026-12 改版：相对脚本 /ajaxfiles.php 也能解析直链", async () => {
+  // 新版下载页不再有 domain1/domain2，改为 POST /ajaxfiles.php?file=N（注意多一个 s），
+  // 表单 {action,websignkey,signs,sign,websign,kd,ves}，响应 {zt,dom,url}。
+  const AJAXFILES_PAGE = `<html><body><script>
+var wp_sign='SIGN9';
+var ajaxdata='DATA9';
+var kdns = 1;
+$.ajax({type:'post', url:'/ajaxfiles.php?file=275859411', data:{'action':'downprocess','websignkey':ajaxdata,'signs':ajaxdata,'sign':wp_sign,'websign':'','kd':kdns,'ves':1}, dataType:'json'});
+</script></body></html>`
+  const { posts } = installFetch(AJAXFILES_PAGE)
+  const res = await newClient().getFilesByShareUrl(
+    SHARE_ID,
+    "",
+    SHARE_PAGE,
+    SHARE_DOMAIN,
+  )
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].url, SHARE_DOMAIN + "/ajaxfiles.php?file=275859411")
+  assert.equal(posts[0].form.get("sign"), "SIGN9")
+  assert.equal(posts[0].form.get("websignkey"), "DATA9")
+  assert.equal(res.url, "https://cdn.example.com/real.zip")
+})

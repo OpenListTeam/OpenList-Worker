@@ -30,6 +30,21 @@ const COOKIE_EXPIRED_MSG = "[Lanzou] Cookie 已过期或失效，请在管理后
 /** 旧版分享下载页结构：相对路径 '/ajaxm.php?file=N'（带引号） */
 const LEGACY_FILE_ID_RE = /'\/ajax(?:file|m)\.php\?file=(\d+)'/
 
+/**
+ * 2026-12 改版的下载接口路径：页面里以 `url : '/ajaxfiles.php?file=N'` 形式出现。
+ *
+ * 与旧版差异：
+ *   - 脚本名是 ajaxfile**s**（多一个 s），拼成 ajaxfile.php 会 404；
+ *   - 页面不再有 domain1/domain2，parseFnPage() 识别不了；
+ *   - 表单为 {action:'downprocess', websignkey:ajaxdata, signs:ajaxdata,
+ *     sign:wp_sign, websign:'', kd:kdns, ves:1}，响应 {zt:1, dom, url}，
+ *     直链为 `${dom}/file/${url}`（与旧版相同）。
+ *
+ * 必须要求「引号紧邻斜杠」：否则 apifile 绝对地址里的 /ajaxfile.php 也会命中，
+ * 导致 SSRF 白名单校验被绕过（安全回归，见 util.test.ts 的 SSRF 用例）。
+ */
+const AJAX_SCRIPT_PATH_RE = /'(\/ajax(?:files|file|m)\.php\?file=(\d+))'/
+
 /** 2026-10 改版：文件页将下载参数移入 /fn? 内页，接口变为 apifile 绝对地址并携带签名 */
 const FN_DOMAIN_RE = /var\s+domain[12]\s*=\s*'([^']*(?:ajaxfile|ajaxm)\.php\?file=(\d+)[^']*)'/
 const FN_SIGN_RE = /var\s+wp_sign\s*=\s*'([^']*)'/
@@ -111,6 +126,38 @@ export function parseFnPage(pageData: string): {
   }
 }
 
+/**
+ * 读取响应里的全部 Set-Cookie（每条一个字符串）。
+ *
+ * 为什么不能只用 `headers.get("set-cookie")`：
+ *  - Node/undici 会把多条 Set-Cookie 用 ", " 拼成一条，而值本身还可能含逗号
+ *    （`expires=Sun, 13-Dec-2026 01:20:33 GMT`）；
+ *  - 拼出来的串里每条之间是 `", cdn_sec_tc=..."`（逗号后带空格），
+ *    旧的切分正则 `/,(?=[a-zA-Z0-9_\-]+=[^;]+)/` 不允许空格，于是整串被当成
+ *    一条 entry，`entry.split(";")[0]` 只留下第一条 cookie；
+ *  - 结果登录接口下发的 `PHPSESSID` / `phpdisk_info` 全部丢失，后续
+ *    mydisk.php 变成未登录访问，拿不到 uid=，最终报「Cookie 已过期或失效」。
+ *
+ * 优先使用标准的 `Headers.getSetCookie()`；运行时不支持时再退回单条解析。
+ */
+function getSetCookieList(headers: Headers): string[] {
+  const withGet = headers as any
+  if (typeof withGet.getSetCookie === "function") {
+    try {
+      const list = withGet.getSetCookie()
+      if (Array.isArray(list) && list.length) return list
+    } catch {
+      // 继续走兜底解析
+    }
+  }
+  const combined = headers.get("set-cookie")
+  if (!combined) return []
+  return combined
+    .split(/,(?=\s*[a-zA-Z0-9_\-]+=)/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 export class LanzouClient {
   private addition: LanzouAddition
   private cookie: string = ""
@@ -170,17 +217,25 @@ export class LanzouClient {
     return this.cookie
   }
 
-  private updateCookie(setCookie: string | null, host?: string) {
-    if (!setCookie) return
-    // set-cookie 里可能直接下发 acw_sc__v2（WAF 挑战通过后），按域缓存
-    const acwMatch = setCookie.match(
-      /(?:^|,\s*)acw_sc__v2=([^;,\s]+)/i,
+  private updateCookie(setCookie: string | string[] | null, host?: string) {
+    // 兼容三种入参：单条字符串、多条数组、以及被运行时拼成一条的字符串
+    const list = (Array.isArray(setCookie)
+      ? setCookie
+      : setCookie
+        ? [setCookie]
+        : []
     )
+      .flatMap((s) => String(s).split(/,(?=\s*[a-zA-Z0-9_\-]+=)/))
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (!list.length) return
+    // set-cookie 里可能直接下发 acw_sc__v2（WAF 挑战通过后），按域缓存
+    const acwMatch = list.join(", ").match(/(?:^|,\s*)acw_sc__v2=([^;,\s]+)/i)
     if (acwMatch && acwMatch[1]) {
       this.acwMap.set(host || this.shareHost(), acwMatch[1])
     }
     const parts = this.cookie ? this.cookie.split(";").map((s) => s.trim()) : []
-    const entries = setCookie.split(/,(?=[a-zA-Z0-9_\-]+=[^;]+)/)
+    const entries = list
     for (const entry of entries) {
       const main = entry.split(";")[0].trim()
       const eqIdx = main.indexOf("=")
@@ -298,7 +353,7 @@ export class LanzouClient {
         }),
       })
 
-      this.updateCookie(res.headers.get("set-cookie"), "up.woozooo.com")
+      this.updateCookie(getSetCookieList(res.headers), "up.woozooo.com")
       const bodyStr = await res.text()
 
       if (bodyStr.includes("acw_sc__v2")) {
@@ -334,6 +389,13 @@ export class LanzouClient {
 
     const uidMatch = html.match(/uid=([^'"&;]+)/)
     if (!uidMatch) {
+      // 页面明确说「账号未激活」时不要说成 Cookie 过期：两者修复动作完全不同
+      // （前者要去蓝奏云网页端激活，后者才是重新填 Cookie/账密）。
+      if (/账号未激活|未激活/.test(html)) {
+        throw new Error(
+          "[Lanzou] 账号未激活，请先在蓝奏云网页端（pc.woozooo.com）完成激活后再试",
+        )
+      }
       throw new Error(COOKIE_EXPIRED_MSG)
     }
     this.uid = uidMatch[1]
@@ -491,7 +553,7 @@ export class LanzouClient {
       })
 
       // 先处理 set-cookie（403 时 WAF 也可能下发 acw_sc__v2，必须缓存）
-      this.updateCookie(res.headers.get("set-cookie"), host)
+      this.updateCookie(getSetCookieList(res.headers), host)
 
       if (res.status === 403 || res.status === 405) {
         const err: any = new Error(`[Lanzou] ${url} 返回 HTTP ${res.status}`)
@@ -768,7 +830,8 @@ export class LanzouClient {
     } catch {
       throw new Error(`[Lanzou] 下载接口响应格式错误: ${resStr}`)
     }
-    if (resp.zt !== 1) {
+    // zt 在不同接口/版本里可能是数字 1 或字符串 "1"，统一按数值判定
+    if (Number(resp.zt) !== 1) {
       throw new Error(
         resp.info || resp.text || `[Lanzou] 提取链接失败 (zt=${resp.zt})`,
       )
@@ -894,21 +957,23 @@ export class LanzouClient {
           }
           resp = await this.postShareAjax(fnPage.url, fnPage.form)
         } else {
-          // 兜底：页面变体（无引号 / 无前导斜杠），沿用原有宽松提取。
-          // 注意：不放行裸 `file=(\d+)` / `file: 123` 这类猜测 —— 它们会在 apifile
-          // 绝对地址上"蒙对" file ID 然后发一个注定失败的请求；识别不了就显式失败
+          // 兜底：相对脚本变体。2026-12 起下载页改为 /ajaxfiles.php?file=N
+          // （注意是 ajaxfile**s**，且页面里没有 domain1/domain2，parseFnPage 认不出）。
+          // AJAX_SCRIPT_PATH_RE 要求脚本路径被引号包裹（'/ajaxfiles.php?file=N'），
+          // 这样 apifile 绝对地址里的 /ajaxfile.php 不会被误当成相对路径。
           try {
             param = htmlJsonToMap(cleanNextPage, cleanNextPage)
           } catch {
             throw new Error(UNKNOWN_SHARE_PAGE_MSG)
           }
-          const fileIdMatch =
-            cleanNextPage.match(/['"]?\/?ajax(?:file|m)\.php\?file=(\d+)['"]?/) ||
-            cleanNextPage.match(/var\s+file_id\s*=\s*['"]?(\d+)['"]?/)
-          const fileId = fileIdMatch ? fileIdMatch[1] : ""
-          if (!fileId) throw new Error(UNKNOWN_SHARE_PAGE_MSG)
+          const scriptMatch = cleanNextPage.match(AJAX_SCRIPT_PATH_RE)
+          const idMatch = cleanNextPage.match(/var\s+file_id\s*=\s*['"]?(\d+)['"]?/)
+          if (!scriptMatch && !idMatch) throw new Error(UNKNOWN_SHARE_PAGE_MSG)
+          const scriptPath = scriptMatch
+            ? scriptMatch[1]
+            : `/ajaxfile.php?file=${idMatch![1]}`
           resp = await this.postShareAjax(
-            `${shareBaseDomain}/ajaxfile.php?file=${fileId}`,
+            `${shareBaseDomain}${scriptPath}`,
             param,
             iframeFullUrl,
           )
