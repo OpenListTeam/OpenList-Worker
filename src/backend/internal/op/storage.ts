@@ -2,6 +2,7 @@ import { resolvePath, getDb, getSettings, saveDb } from "../model/db"
 import { isSafeUrl } from "../../pkg/http"
 import { encodeDownloadPath } from "../../pkg/path"
 import { canUseProxyEndpoint, normalizeExtList } from "../driver/proxy"
+import { getDisableIndex } from "../driver/storageopts"
 import { FileItem, StorageDriver, calcFileType } from "../driver/base"
 import { Onedrive } from "../../drivers/onedrive/driver"
 import { OnedriveAPP } from "../../drivers/onedrive_app/driver"
@@ -1454,9 +1455,21 @@ export async function flushPendingDriverState(
  */
 export async function listItems(
   virtualPath: string,
-  requestContext?: StorageRequestContext,
+  requestContext?: StorageRequestContext & { forSearch?: boolean },
 ): Promise<{ content: FileItem[]; provider: string; storage?: any }> {
   const resolved = await resolvePath(virtualPath, requestContext?.env)
+  // 搜索和建索引时跳过整个挂载，避免回源。普通浏览仍由目录权限控制。
+  if (
+    requestContext?.forSearch &&
+    resolved.storage &&
+    getDisableIndex(resolved.storage)
+  ) {
+    return {
+      content: [],
+      provider: resolved.storage.driver,
+      storage: resolved.storage,
+    }
+  }
   return listItemsResolved(resolved, virtualPath, requestContext)
 }
 

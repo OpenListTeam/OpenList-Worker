@@ -45,25 +45,11 @@ import {
 import { safeErrorMessage } from "../pkg/errs"
 import { encodeDownloadPath } from "../pkg/path"
 import { search } from "../internal/op/search"
-import { getDisableIndex } from "../internal/driver/storageopts"
 import { parseZip, extractZipEntry, ZipArchive } from "../internal/archive/zip"
 import { assertSafeUrl, getTrustedHosts } from "../pkg/http"
 import { seedRouter, torrentLegacyRouter } from "./seed"
 import { r2CanSignDirectUpload } from "../drivers/r2/driver"
 
-/**
- * 该路径所属存储是否禁止目录列表（对齐 Go handles.FsList 的 DisableIndex 判断）。
- * 存储无法解析时返回 false，避免误伤虚拟目录。
- */
-async function isStorageIndexDisabled(reqPath: string): Promise<boolean> {
-  try {
-    const resolved = await resolvePath(reqPath)
-    if (!resolved?.storage) return false
-    return getDisableIndex(resolved.storage)
-  } catch {
-    return false
-  }
-}
 import {
   clampChunkSize,
   deleteSession,
@@ -432,15 +418,6 @@ fsRouter.post("/list", async (c) => {
     if (!canAccess(user, meta, reqPath, body.password || "")) {
       return c.json(
         { code: 403, message: "Access denied (wrong password or not in read_users)", data: null },
-        403,
-      )
-    }
-
-    // disable_index（对齐 Go handles.FsList）：该存储禁止目录列表时，
-    // 即使有读权限也不返回内容，避免分享单文件后被逐级浏览整个存储。
-    if (await isStorageIndexDisabled(reqPath)) {
-      return c.json(
-        { code: 403, message: "Index is disabled for this storage", data: null },
         403,
       )
     }

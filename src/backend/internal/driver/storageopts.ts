@@ -7,7 +7,7 @@
  * Go 对应位置：
  *   - model.Storage.ProxyRange            → proxy_range（driver.Config.ProxyRangeOption）
  *   - model.Storage.EnableSign            → common.IsStorageSignEnabled
- *   - model.Storage.DisableIndex          → handles.FsList
+ *   - model.Storage.DisableIndex          → 搜索与索引遍历
  *
  * 说明：存储级 cache_expiration / custom_cache_policies 已随持久缓存一并移除，
  * 这两个字段即使残留在 storage.addition 里也不会再被任何代码读取。

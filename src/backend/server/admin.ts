@@ -590,13 +590,13 @@ const ENABLE_SIGN_FIELD = {
   help: "Enable signature validation for this storage",
 }
 
-/** 禁止目录列表（对齐 Go model.Storage.DisableIndex） */
+/** 搜索和建索引时跳过此存储 */
 const DISABLE_INDEX_FIELD = {
   name: "disable_index",
   type: "bool",
   default: "false",
   required: false,
-  help: "Disable directory listing for this storage",
+  help: "Exclude this storage from search and indexing",
 }
 
 /**
