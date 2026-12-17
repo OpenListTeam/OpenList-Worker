@@ -61,7 +61,7 @@ export async function search(
 
     let items: FileItem[] = []
     try {
-      const res = await listItems(dirPath)
+      const res = await listItems(dirPath, { env, forSearch: true })
       items = res.content || []
     } catch {
       // If listing this branch fails (e.g. storage offline), continue search elsewhere
