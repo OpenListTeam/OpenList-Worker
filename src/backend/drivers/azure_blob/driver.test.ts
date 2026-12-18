@@ -16,6 +16,7 @@ for (const scenario of [
   },
   {
     name: "list signs the decoded prefix exactly once",
+    prefix: "备份 +%2F/",
     run: (driver: AzureBlobDriver) =>
       driver.list("/Azure/备份 +%2F", "/备份 +%2F"),
     method: "GET",
@@ -39,6 +40,21 @@ for (const scenario of [
     query: "",
     length: "3",
   },
+  {
+    name: "copy signs the encoded source header and destination path",
+    run: (driver: AzureBlobDriver) =>
+      driver.copy(
+        "/Azure/src",
+        "/Azure/dst",
+        ["a #?.txt"],
+        "/src/a #?.txt",
+        "/dst/a #?.txt",
+      ),
+    method: "PUT",
+    path: "/backups/dst/a%20%23%3F.txt",
+    copySource: endpoint + "/backups/src/a%20%23%3F.txt",
+    query: "",
+  },
 ]) {
   test(scenario.name, async (t) => {
     const driver = new AzureBlobDriver({
@@ -50,7 +66,7 @@ for (const scenario of [
     const fetchMock = t.mock.method(globalThis, "fetch", async () =>
       scenario.method === "GET"
         ? new Response("<EnumerationResults><Blobs/></EnumerationResults>")
-        : new Response(null, { status: 201 }),
+        : new Response(null, { status: scenario.copySource ? 202 : 201 }),
     )
     await scenario.run(driver)
     assert.equal(fetchMock.mock.callCount(), 1)
@@ -64,6 +80,17 @@ for (const scenario of [
       assert.equal(url.searchParams.get("delimiter"), "/")
       assert.equal(url.searchParams.get("comp"), "list")
       assert.equal(url.searchParams.get("restype"), "container")
+      if (scenario.prefix === undefined) {
+        assert.equal(url.searchParams.has("prefix"), false)
+      } else {
+        assert.equal(url.searchParams.get("prefix"), scenario.prefix)
+      }
+    } else {
+      assert.equal(req.headers.get("content-length"), scenario.length ?? "0")
+      assert.equal(
+        req.headers.get("x-ms-copy-source"),
+        scenario.copySource ?? null,
+      )
     }
     const type = scenario.method === "PUT" ? "application/octet-stream" : ""
     const stringToSign = [
@@ -80,6 +107,9 @@ for (const scenario of [
       "", // If-Unmodified-Since
       "", // Range
       ...(scenario.method === "PUT" ? ["x-ms-blob-type:BlockBlob"] : []),
+      ...(scenario.copySource
+        ? ["x-ms-copy-source:" + scenario.copySource]
+        : []),
       "x-ms-date:" + req.headers.get("x-ms-date"),
       ...(scenario.folder ? ["x-ms-meta-hdi_isfolder:true"] : []),
       "x-ms-version:2021-08-06",
