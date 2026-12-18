@@ -120,31 +120,37 @@ export class AzureBlobDriver implements StorageDriver {
     }
   }
 
+  private blobUrl(path: string): URL {
+    const encoded = path.split("/").map(encodeURIComponent).join("/")
+    return new URL(
+      `${this.endpoint}/${this.container}${encoded ? "/" + encoded : ""}`,
+    )
+  }
+
   /** 计算 SharedKey 签名（stringToSign） */
   private async sharedKeySignature(
     method: string,
-    path: string,
-    query: string,
+    url: URL,
     extraHeaders: Record<string, string>,
     contentLength: string,
     contentType: string,
   ): Promise<string> {
-    const xmsDate = extraHeaders["x-ms-date"] || ""
     const canonicalHeaders = Object.keys(extraHeaders)
       .filter((k) => k.startsWith("x-ms-"))
       .sort()
       .map((k) => `${k.toLowerCase()}:${extraHeaders[k].trim()}\n`)
       .join("")
-    const canonicalResource = `/${this.accountName}${path ? "/" + path : ""}\n${query
-      .split("&")
-      .filter(Boolean)
-      .sort()
-      .map((p) => {
-        const [k, v] = p.split("=")
-        return `${k.toLowerCase()}:${v || ""}`
-      })
-      .join("\n")}`
-    const stringToSign = `${method}\n\n\n${contentLength}\n\n${contentType}\n\n\n\n\n\n\n${canonicalHeaders}${canonicalResource}`
+    // Shared Key 保留请求路径的编码（含容器），查询参数则按解码后的值签名。
+    let canonicalResource = `/${this.accountName}${url.pathname}`
+    const params = new URLSearchParams()
+    for (const [key, value] of url.searchParams) {
+      params.append(key.toLowerCase(), value)
+    }
+    for (const key of [...new Set(params.keys())].sort()) {
+      canonicalResource += `\n${key}:${params.getAll(key).sort().join(",")}`
+    }
+    const signedLength = contentLength === "0" ? "" : contentLength
+    const stringToSign = `${method}\n\n\n${signedLength}\n\n${contentType}\n\n\n\n\n\n\n${canonicalHeaders}${canonicalResource}`
     return hmacSha256Base64(stringToSign, this.keyBytes)
   }
 
@@ -167,15 +173,15 @@ export class AzureBlobDriver implements StorageDriver {
       "x-ms-version": "2021-08-06",
       ...(options.extraHeaders || {}),
     }
+    const url = this.blobUrl(path)
+    url.search = query
     const signature = await this.sharedKeySignature(
       method,
-      path,
-      query,
+      url,
       extraHeaders,
       contentLength,
       contentType,
     )
-    const url = `${this.endpoint}/${this.container}${path ? "/" + path : ""}${query ? "?" + query : ""}`
     const headers: Record<string, string> = {
       Authorization: `SharedKey ${this.accountName}:${signature}`,
       ...extraHeaders,
@@ -210,7 +216,8 @@ export class AzureBlobDriver implements StorageDriver {
   async list(_v: string, physicalPath: string): Promise<FileItem[]> {
     let prefix = this.getKey(physicalPath)
     if (prefix) prefix = ensureTrailingSlash(prefix)
-    const query = `restype=container&comp=list&delimiter=%2F&prefix=${encodeURIComponent(prefix)}`
+    let query = "restype=container&comp=list&delimiter=%2F"
+    if (prefix) query += `&prefix=${encodeURIComponent(prefix)}`
     const res = await this.request("GET", "", query)
     if (!res.ok) throw new Error(`[AzureBlob] list failed: HTTP ${res.status}`)
     const xml = await res.text()
@@ -323,7 +330,11 @@ export class AzureBlobDriver implements StorageDriver {
     await this.copyBlob(srcKey, dstKey)
   }
 
-  async put(_v: string, physicalPath: string, content: Uint8Array): Promise<void> {
+  async put(
+    _v: string,
+    physicalPath: string,
+    content: Uint8Array,
+  ): Promise<void> {
     const key = this.getKey(physicalPath)
     const res = await this.request("PUT", key, "", {
       body: new Uint8Array(content),
@@ -334,7 +345,7 @@ export class AzureBlobDriver implements StorageDriver {
   }
 
   private async copyBlob(srcKey: string, dstKey: string): Promise<void> {
-    const srcUrl = `${this.endpoint}/${this.container}/${srcKey}`
+    const srcUrl = this.blobUrl(srcKey).href
     const res = await this.request("PUT", dstKey, "", {
       body: new Uint8Array(0),
       contentType: "application/octet-stream",
