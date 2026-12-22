@@ -345,7 +345,7 @@ export class AliyunOpenClient {
   public async remove(fileId: string): Promise<void> {
     const way = this.addition.remove_way || "trash"
     await this.openApiRequest(
-      way === "trash" ? "/openFile/recyclebin" : "/openFile/delete",
+      way === "trash" ? "/openFile/recyclebin/trash" : "/openFile/delete",
       { drive_id: this.driveId, file_id: fileId },
     )
   }
@@ -372,7 +372,8 @@ export class AliyunOpenClient {
     parentFileId: string,
     filename: string,
     content: Uint8Array,
-  ): Promise<void> {
+    checkNameMode: "auto_rename" | "refuse" = "auto_rename",
+  ): Promise<string> {
     const size = content.length
     const createResp = await this.openApiRequest<any>("/openFile/create", {
       drive_id: this.driveId,
@@ -380,11 +381,11 @@ export class AliyunOpenClient {
       name: filename,
       type: "file",
       size,
-      check_name_mode: "auto_rename",
+      check_name_mode: checkNameMode,
       part_info_list: [{ part_number: 1 }],
     })
     const uploadUrl = createResp.part_info_list?.[0]?.upload_url
-    if (!uploadUrl) return
+    if (!uploadUrl) return createResp.file_id || ""
     const putRes = await fetch(uploadUrl, {
       method: "PUT",
       body: content as any,
@@ -397,5 +398,6 @@ export class AliyunOpenClient {
       file_id: createResp.file_id,
       upload_id: createResp.upload_id,
     })
+    return createResp.file_id || ""
   }
 }

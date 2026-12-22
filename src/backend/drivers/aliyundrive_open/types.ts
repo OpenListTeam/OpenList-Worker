@@ -7,6 +7,8 @@ export interface AliyundriveOpenAddition {
   order_by?: string
   order_direction?: string
   remove_way?: "trash" | "delete"
+  /** 同名文件处理方式: replace(默认, 覆盖旧文件) | auto_rename(沿用旧行为, 自动改名) */
+  overwrite_mode?: "replace" | "auto_rename"
   chunk_size?: number
   // 在线 API 模式
   use_online_api?: boolean
